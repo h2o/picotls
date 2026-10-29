@@ -1913,10 +1913,23 @@ static void test_stateless_hrr_aad_change(void)
     ptls_buffer_dispose(&sbuf);
 }
 
+static int ech_rejected_cert_verified_against_public_name;
+
+static int verify_cert_against_public_name(ptls_verify_certificate_t *self, ptls_t *tls, const char *server_name,
+                                           int (**verifier)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t), void **verify_data,
+                                           ptls_iovec_t *certs, size_t num_certs)
+{
+    /* when ECH is rejected, the certificate is validated against ECHConfig.public_name of ECH_ALTERNATIVE_CONFIG_LIST */
+    ech_rejected_cert_verified_against_public_name = server_name != NULL && strcmp(server_name, "example.com") == 0;
+    return 0;
+}
+
 static void test_ech_config_mismatch(void)
 {
     ptls_t *client, *server;
     ptls_buffer_t cbuf, sbuf, decryptbuf;
+    ptls_verify_certificate_t vc = {verify_cert_against_public_name, get_signature_algorithms(NULL)},
+                              *vc_orig = ctx->verify_certificate;
     size_t consumed;
     int ret;
     ptls_iovec_t retry_configs = {NULL};
@@ -1925,6 +1938,9 @@ static void test_ech_config_mismatch(void)
             .configs = ptls_iovec_init((void *)ECH_ALTERNATIVE_CONFIG_LIST, sizeof(ECH_ALTERNATIVE_CONFIG_LIST) - 1),
             .retry_configs = &retry_configs,
         }};
+
+    ctx->verify_certificate = &vc;
+    ech_rejected_cert_verified_against_public_name = 0;
 
     client = ptls_new(ctx, 0);
     ptls_set_server_name(client, "test.example.com", 0);
@@ -1946,6 +1962,7 @@ static void test_ech_config_mismatch(void)
     ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
     ok(ret == PTLS_ALERT_ECH_REQUIRED);
     ok(sbuf.off == consumed);
+    ok(ech_rejected_cert_verified_against_public_name);
     ok(retry_configs.len == sizeof(ECH_CONFIG_LIST) - 1);
     ok(memcmp(retry_configs.base, ECH_CONFIG_LIST, retry_configs.len) == 0);
     sbuf.off = 0;
@@ -1968,6 +1985,7 @@ static void test_ech_config_mismatch(void)
     ptls_buffer_dispose(&sbuf);
     ptls_buffer_dispose(&decryptbuf);
     free(retry_configs.base);
+    ctx->verify_certificate = vc_orig;
 }
 
 /* Per RFC 9849 §6.1.5, if the HRR confirmed ECH acceptance, the ServerHello MUST also confirm it. Here we force HRR, let the
