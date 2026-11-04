@@ -1501,12 +1501,13 @@ static int derive_exporter_secret(ptls_t *tls, int is_early)
 
 static void free_exporter_master_secret(ptls_t *tls, int is_early)
 {
-    uint8_t *slot = is_early ? tls->exporter_master_secret.early : tls->exporter_master_secret.one_rtt;
-    if (slot == NULL)
+    uint8_t **slot = is_early ? &tls->exporter_master_secret.early : &tls->exporter_master_secret.one_rtt;
+    if (*slot == NULL)
         return;
     assert(tls->key_schedule != NULL);
-    ptls_clear_memory(slot, tls->key_schedule->hashes[0].algo->digest_size);
-    free(slot);
+    ptls_clear_memory(*slot, tls->key_schedule->hashes[0].algo->digest_size);
+    free(*slot);
+    *slot = NULL;
 }
 
 static int derive_resumption_secret(ptls_key_schedule_t *sched, uint8_t *secret, ptls_iovec_t nonce)
@@ -2922,6 +2923,10 @@ static int client_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
         ret = PTLS_ALERT_ILLEGAL_PARAMETER;
         goto Exit;
     }
+
+    /* discard the early exporter secret unless the PSK is used */
+    if (sh.is_retry_request || !tls->is_psk_handshake)
+        free_exporter_master_secret(tls, 1);
 
     if (sh.is_retry_request) {
         if ((ret = key_schedule_select_cipher(tls->key_schedule, tls->cipher_suite, 0, &tls->ctx->pre_shared_key.secret)) != 0)
