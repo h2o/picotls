@@ -2159,7 +2159,16 @@ static void test_stateless_hrr_aad_change(void)
     ptls_buffer_dispose(&sbuf);
 }
 
-static void test_ech_config_mismatch(void)
+static int buffer_contains(ptls_buffer_t *buf, const char *needle)
+{
+    size_t needle_len = strlen(needle);
+    for (size_t i = 0; i + needle_len <= buf->off; ++i)
+        if (memcmp(buf->base + i, needle, needle_len) == 0)
+            return 1;
+    return 0;
+}
+
+static void test_ech_config_mismatch(int hrr)
 {
     ptls_t *client, *server;
     ptls_buffer_t cbuf, sbuf, decryptbuf;
@@ -2171,6 +2180,7 @@ static void test_ech_config_mismatch(void)
             .configs = ptls_iovec_init((void *)ECH_ALTERNATIVE_CONFIG_LIST, sizeof(ECH_ALTERNATIVE_CONFIG_LIST) - 1),
             .retry_configs = &retry_configs,
         }};
+    ptls_handshake_properties_t server_hs_prop = {.server.enforce_retry = hrr};
 
     client = ptls_new(ctx, 0);
     ptls_set_server_name(client, "test.example.com", 0);
@@ -2182,8 +2192,25 @@ static void test_ech_config_mismatch(void)
     ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_hs_prop);
     ok(ret == PTLS_ERROR_IN_PROGRESS);
 
+    if (hrr) {
+        consumed = cbuf.off;
+        ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
+        ok(ret == PTLS_ERROR_IN_PROGRESS);
+        ok(cbuf.off == consumed);
+        cbuf.off = 0;
+
+        /* ECH is rejected by HRR, therefore CH2 is an updated ClientHelloOuter that must not carry the true server name (RFC 9849
+         * Section 6.1.6) */
+        consumed = sbuf.off;
+        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
+        ok(ret == PTLS_ERROR_IN_PROGRESS);
+        ok(sbuf.off == consumed);
+        sbuf.off = 0;
+        ok(!buffer_contains(&cbuf, "test.example.com"));
+    }
+
     consumed = cbuf.off;
-    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
     ok(ret == 0);
     ok(cbuf.off == consumed);
     cbuf.off = 0;
@@ -2986,7 +3013,8 @@ static void test_all_handshakes(void)
             subtest("ech (server-only)", test_all_handshakes_core);
             test_client_ech_configs = ptls_iovec_init(ECH_CONFIG_LIST, sizeof(ECH_CONFIG_LIST) - 1);
         }
-        subtest("ech-config-mismatch", test_ech_config_mismatch);
+        subtest("ech-config-mismatch", test_ech_config_mismatch, 0);
+        subtest("ech-config-mismatch-hrr", test_ech_config_mismatch, 1);
         subtest("ech-hrr-accept-sh-reject", test_ech_hrr_accept_sh_reject);
         subtest("ech-null-configs-no-ech", test_ech_null_configs_no_ech);
         subtest("ech-short-payload", test_ech_short_payload);

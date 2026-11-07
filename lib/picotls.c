@@ -2194,6 +2194,15 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
 
     assert(mode == ENCODE_CH_MODE_INNER || ech != NULL);
 
+    /* PSK identities are replaced by GREASE values (RFC 9849 Section 6.1.2) in ClientHelloOuter, as well as in the second
+     * ClientHello built in mode ENCODE_CH_MODE_INNER, which is sent after ECH is rejected by HelloRetryRequest. */
+    int grease_psk = 0;
+    if (mode == ENCODE_CH_MODE_OUTER) {
+        grease_psk = ech->state != PTLS_ECH_STATE_GREASE;
+    } else if (mode == ENCODE_CH_MODE_INNER && is_second_flight) {
+        grease_psk = ech != NULL && ech->state == PTLS_ECH_STATE_OFFERED && ech->aead == NULL;
+    }
+
     ptls_buffer_push_message_body(sendbuf, NULL, PTLS_HANDSHAKE_TYPE_CLIENT_HELLO, {
         /* legacy_version */
         ptls_buffer_push16(sendbuf, 0x0303);
@@ -2339,7 +2348,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                 buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_PRE_SHARED_KEY, {
                     ptls_buffer_push_block(sendbuf, 2, {
                         ptls_buffer_push_block(sendbuf, 2, {
-                            if (mode == ENCODE_CH_MODE_OUTER && ech->state != PTLS_ECH_STATE_GREASE) {
+                            if (grease_psk) {
                                 if ((ret = ptls_buffer_reserve(sendbuf, psk_identity.len)) != 0)
                                     goto Exit;
                                 ctx->random_bytes(sendbuf->base + sendbuf->off, psk_identity.len);
@@ -2349,7 +2358,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                             }
                         });
                         uint32_t age;
-                        if (mode == ENCODE_CH_MODE_OUTER && ech->state != PTLS_ECH_STATE_GREASE) {
+                        if (grease_psk) {
                             ctx->random_bytes(&age, sizeof(age));
                         } else {
                             age = obfuscated_ticket_age;
@@ -2376,16 +2385,16 @@ Exit:
 }
 
 /**
- * Feeds the CH message into the hash, computing the PSK binder if necessary. `binder_key` must be derived before calling this
- * function.
+ * Feeds the CH message into the hash. If `binder_key` is non-NULL, the PSK binder is computed using that key, which must be derived
+ * before calling this function.
  */
-static int update_ch_hash_and_binder(ptls_key_schedule_t *ks, uint8_t *ch, size_t ch_start, size_t ch_end, int has_psk,
-                                     uint8_t *binder_key, int is_outer)
+static int update_ch_hash_and_binder(ptls_key_schedule_t *ks, uint8_t *ch, size_t ch_start, size_t ch_end, uint8_t *binder_key,
+                                     int is_outer)
 {
     int ret = 0;
     size_t hash_off = ch_start;
 
-    if (has_psk) {
+    if (binder_key != NULL) {
         size_t psk_binder_off = ch_end - (3 + ks->hashes[0].algo->digest_size);
         ptls__key_schedule_update_hash(ks, ch + hash_off, psk_binder_off - hash_off, is_outer);
         hash_off = psk_binder_off;
@@ -2416,6 +2425,13 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
 
     if (tls->server_name != NULL && !ptls_server_name_is_ipaddr(tls->server_name))
         sni_name = tls->server_name;
+
+    /* When ECH has been rejected by HelloRetryRequest, the second ClientHello is an updated ClientHelloOuter (RFC 9849 Section
+     * 6.1.6). It is built as an ordinary ClientHello using the outer client_random and transcript, but the server name and the PSK
+     * (see `encode_client_hello`) have to be those of ClientHelloOuter, so that the protected values are not exposed. */
+    int ech_rejected_by_hrr = is_second_flight && tls->ech.state == PTLS_ECH_STATE_OFFERED && tls->ech.aead == NULL;
+    if (ech_rejected_by_hrr)
+        sni_name = tls->ech.client.public_name;
 
     /* try to use ECH (ignore broken ECHConfigList; it is delivered insecurely) */
     if (properties != NULL) {
@@ -2531,13 +2547,12 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
                                    tls->key_schedule->hashes[0].algo->digest_size, cookie, tls->client.using_early_data)) != 0)
         goto Exit;
 
-    /* update the message hash, filling in the PSK binder HMAC if necessary */
-    if (psk.secret.base != NULL) {
-        if ((ret = derive_secret_with_empty_digest(tls->key_schedule, binder_key, psk.label)) != 0)
-            goto Exit;
-    }
+    /* update the message hash, filling in the PSK binder HMAC if necessary (the binder of a GREASE PSK is left random) */
+    int use_binder = psk.secret.base != NULL && !ech_rejected_by_hrr;
+    if (use_binder && (ret = derive_secret_with_empty_digest(tls->key_schedule, binder_key, psk.label)) != 0)
+        goto Exit;
     if ((ret = update_ch_hash_and_binder(tls->key_schedule, emitter->buf->base, mess_start, emitter->buf->off,
-                                         psk.secret.base != NULL, binder_key, 0)) != 0)
+                                         use_binder ? binder_key : NULL, 0)) != 0)
         goto Exit;
 
     /* ECH */
@@ -2610,7 +2625,7 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
             ptls_aead_free(tls->ech.aead);
             tls->ech.aead = NULL;
             if ((ret = update_ch_hash_and_binder(tls->key_schedule, emitter->buf->base, mess_start, emitter->buf->off,
-                                                     psk.secret.base != NULL, binder_key, 0)) != 0)
+                                                 use_binder ? binder_key : NULL, 0)) != 0)
                 goto Exit;
         } else {
             /* update outer hash */
