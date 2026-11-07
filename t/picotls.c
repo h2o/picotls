@@ -914,6 +914,8 @@ static ptls_t *clone_tls(ptls_t *src)
     ptls_buffer_dispose(&sess_data);
 
     check_clone(src, dest);
+    /* Handshake metadata is not included in the exported session. */
+    ok(ptls_get_negotiated_group(dest) == 0);
 
     return dest;
 }
@@ -926,6 +928,10 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     uint8_t cbuf_small[16384], sbuf_small[16384], decbuf_small[16384];
     ptls_buffer_t cbuf, sbuf, decbuf;
     size_t consumed, max_early_data_size = 0;
+    uint16_t expected_group = ticket.base != NULL && !require_client_authentication && !ctx->require_dhe_on_psk &&
+                                      !ctx_peer->require_dhe_on_psk
+                                  ? 0
+                                  : ctx_peer->key_exchanges[0]->id;
     int ret;
     const char *req = "GET / HTTP/1.0\r\n\r\n";
     const char *resp = "HTTP/1.0 200 OK\r\n\r\nhello world\n";
@@ -939,6 +945,8 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
 
     client = ptls_new(ctx, 0);
     server = ptls_new(ctx_peer, 1);
+    ok(ptls_get_negotiated_group(client) == 0);
+    ok(ptls_get_negotiated_group(server) == 0);
     ptls_buffer_init(&cbuf, cbuf_small, sizeof(cbuf_small));
     ptls_buffer_init(&sbuf, sbuf_small, sizeof(sbuf_small));
     ptls_buffer_init(&decbuf, decbuf_small, sizeof(decbuf_small));
@@ -981,6 +989,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_hs_prop);
     ok(ret == PTLS_ERROR_IN_PROGRESS);
     ok(cbuf.off != 0);
+    ok(ptls_get_negotiated_group(client) == 0);
 
     switch (mode) {
     case TEST_HANDSHAKE_2RTT:
@@ -988,6 +997,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     case TEST_HANDSHAKE_HRR_STATELESS:
         consumed = cbuf.off;
         ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
+        ok(ptls_get_negotiated_group(server) == 0);
         if (mode == TEST_HANDSHAKE_HRR_STATELESS) {
             ok(ret == PTLS_ERROR_STATELESS_RETRY);
             ptls_free(server);
@@ -1001,6 +1011,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
         consumed = sbuf.off;
         ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
         ok(ret == PTLS_ERROR_IN_PROGRESS);
+        ok(ptls_get_negotiated_group(client) == 0);
         ok(sbuf.off == consumed);
         ok(cbuf.off != 0);
         sbuf.off = 0;
@@ -1053,11 +1064,14 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
         ok(decbuf.off == strlen(req));
         ok(memcmp(decbuf.base, req, decbuf.off) == 0);
         ok(!ptls_handshake_is_complete(server));
+        ok(ptls_get_negotiated_group(server) == expected_group);
         cbuf.off = 0;
         decbuf.off = 0;
 
         ret = ptls_send(server, &sbuf, resp, strlen(resp));
         ok(ret == 0);
+        ok(!ptls_handshake_is_complete(server));
+        ok(ptls_get_negotiated_group(server) == expected_group);
     } else {
         ok(consumed == cbuf.off);
         cbuf.off = 0;
@@ -1082,6 +1096,10 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
     ok(ret == 0);
     ok(cbuf.off != 0);
+    ok(ptls_handshake_is_complete(client));
+    ok(ptls_get_negotiated_group(client) == expected_group);
+    ok(!ptls_handshake_is_complete(server));
+    ok(ptls_get_negotiated_group(server) == expected_group);
     if (check_ch) {
         ok(ptls_get_server_name(client) != NULL);
         ok(strcmp(ptls_get_server_name(client), "test.example.com") == 0);
@@ -1186,6 +1204,8 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     }
 
     /* original_server is used for the server-side checks because handshake data is never migrated */
+    ok(ptls_get_negotiated_group(client) == expected_group);
+    ok(ptls_get_negotiated_group(original_server) == expected_group);
     if (ctx_peer->ech.server.create_opener != NULL && test_client_ech_configs.len > 0) {
         ok(ptls_is_ech_handshake(client, NULL, NULL, NULL));
         ok(ptls_is_ech_handshake(original_server, NULL, NULL, NULL));
@@ -1340,6 +1360,90 @@ static void test_key_update(void)
 {
     test_handshake(ptls_iovec_init(NULL, 0), TEST_HANDSHAKE_KEY_UPDATE, 0, 0, 0, 0);
     test_handshake(ptls_iovec_init(NULL, 0), TEST_HANDSHAKE_KEY_UPDATE, 0, 0, 0, 1);
+}
+
+static void do_test_plaintext_alert(int to_client, int after_handshake)
+{
+    static const uint8_t close_notify[] = {PTLS_CONTENT_TYPE_ALERT, 0x03, 0x03, 0x00, 0x02, PTLS_ALERT_LEVEL_WARNING,
+                                           PTLS_ALERT_CLOSE_NOTIFY};
+    ptls_t *client = ptls_new(ctx, 0), *server = ptls_new(ctx_peer, 1);
+    ptls_buffer_t cbuf, sbuf, decbuf;
+    size_t consumed;
+    int ret;
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+    ptls_buffer_init(&decbuf, "", 0);
+
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+
+    if (!after_handshake) {
+        if (to_client) {
+            /* feed ServerHello only, so that the client has the handshake key installed */
+            consumed = 5 + (sbuf.base[3] << 8 | sbuf.base[4]);
+            ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+            ok(ret == PTLS_ERROR_IN_PROGRESS);
+            ok(client->state == PTLS_STATE_CLIENT_EXPECT_ENCRYPTED_EXTENSIONS);
+            ok(client->traffic_protection.dec.aead != NULL);
+            /* alert sent by the client is protected by the handshake key */
+            ret = ptls_send_alert(client, &cbuf, PTLS_ALERT_LEVEL_WARNING, PTLS_ALERT_CLOSE_NOTIFY);
+            ok(ret == 0);
+            ok(cbuf.off > 0 && cbuf.base[0] == PTLS_CONTENT_TYPE_APPDATA);
+            consumed = cbuf.off;
+            ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+            ok(ret == PTLS_ALERT_TO_PEER_ERROR(PTLS_ALERT_CLOSE_NOTIFY));
+            cbuf.off = 0;
+            /* unprotected alert is rejected by the client */
+            consumed = sizeof(close_notify);
+            ret = ptls_handshake(client, &cbuf, close_notify, &consumed, NULL);
+            ok(ret == PTLS_ALERT_HANDSHAKE_FAILURE);
+        } else {
+            ok(server->state == PTLS_STATE_SERVER_EXPECT_FINISHED);
+            ok(server->traffic_protection.dec.aead != NULL);
+            /* unprotected alert is accepted by the server until it receives client Finished */
+            consumed = sizeof(close_notify);
+            ret = ptls_handshake(server, &sbuf, close_notify, &consumed, NULL);
+            ok(ret == PTLS_ALERT_TO_PEER_ERROR(PTLS_ALERT_CLOSE_NOTIFY));
+        }
+        goto Exit;
+    }
+
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    ok(ret == 0);
+    ok(consumed == sbuf.off);
+    sbuf.off = 0;
+    consumed = cbuf.off;
+    ret = ptls_receive(server, &decbuf, cbuf.base, &consumed);
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    ok(server->state == PTLS_STATE_SERVER_POST_HANDSHAKE);
+
+    /* an unprotected close_notify (which could have been injected by an on-path attacker) must not be taken as a closure */
+    consumed = sizeof(close_notify);
+    ret = ptls_receive(to_client ? client : server, &decbuf, close_notify, &consumed);
+    ok(ret == PTLS_ALERT_HANDSHAKE_FAILURE);
+
+Exit:
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
+    ptls_buffer_dispose(&decbuf);
+    ptls_free(client);
+    ptls_free(server);
+}
+
+static void test_plaintext_alert(void)
+{
+    subtest("to-client-during-handshake", do_test_plaintext_alert, 1, 0);
+    subtest("to-server-during-handshake", do_test_plaintext_alert, 0, 0);
+    subtest("to-client-after-handshake", do_test_plaintext_alert, 1, 1);
+    subtest("to-server-after-handshake", do_test_plaintext_alert, 0, 1);
 }
 
 static void test_hrr_handshake(void)
@@ -1559,6 +1663,148 @@ static void test_hrr_cipher_suite_mismatch(void)
     ptls_free(client);
     ctx->cipher_suites = client_cipher_suites_orig;
     ctx_peer->cipher_suites = server_cipher_suites_orig;
+}
+
+static int on_copy_ticket(ptls_encrypt_ticket_t *self, ptls_t *tls, int is_encrypt, ptls_buffer_t *dst, ptls_iovec_t src);
+static int on_save_ticket(ptls_save_ticket_t *self, ptls_t *tls, ptls_iovec_t src, const ptls_save_ticket_properties_t *properties);
+static ptls_iovec_t saved_tickets[8];
+
+/**
+ * Tests a resumption attempt in which HRR selects a cipher-suite different from that of the ticket (AES128-GCM-SHA256). If
+ * `hrr_csid` has the same hash, the ticket is expected to be offered again in the second ClientHello; otherwise, it has to be
+ * dropped. In either case, the handshake must complete as a full handshake using the cipher-suite selected by HRR, as the server
+ * never resumes after sending HRR.
+ */
+static void test_hrr_resumption_cipher_suite_change(int hrr_csid)
+{
+    ptls_t *client = NULL, *server = NULL;
+    ptls_handshake_properties_t client_hs_prop = {{{{NULL}}}}, server_hs_prop = {{{{NULL}}}};
+    ptls_cipher_suite_t **client_cipher_suites_orig = ctx->cipher_suites, **server_cipher_suites_orig = ctx_peer->cipher_suites;
+    ptls_cipher_suite_t *client_cipher_suites_ticket_first[] = {find_cipher(ctx, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256),
+                                                                find_cipher(ctx, hrr_csid), NULL};
+    ptls_cipher_suite_t *client_cipher_suites_hrr_first[] = {client_cipher_suites_ticket_first[1],
+                                                             client_cipher_suites_ticket_first[0], NULL};
+    ptls_cipher_suite_t *server_cipher_suites[] = {find_cipher(ctx_peer, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256),
+                                                   find_cipher(ctx_peer, hrr_csid), NULL};
+    ptls_encrypt_ticket_t et = {on_copy_ticket};
+    ptls_save_ticket_t st = {on_save_ticket};
+    ptls_buffer_t cbuf, sbuf, decbuf;
+    size_t consumed, nst_off, cipher_off;
+    int ret, expect_psk_offered;
+
+    if (client_cipher_suites_ticket_first[0] == NULL || client_cipher_suites_ticket_first[1] == NULL ||
+        server_cipher_suites[0] == NULL || server_cipher_suites[1] == NULL) {
+        note("skipping test because the backend does not provide the cipher suites being tested");
+        return;
+    }
+    expect_psk_offered = client_cipher_suites_ticket_first[0]->hash == client_cipher_suites_ticket_first[1]->hash;
+
+    assert(ctx_peer->ticket_lifetime == 0);
+    assert(ctx_peer->encrypt_ticket == NULL);
+    assert(ctx->save_ticket == NULL);
+    assert(!ctx_peer->server_cipher_preference);
+    memset(saved_tickets, 0, sizeof(saved_tickets));
+
+    /* The server honors the preference of the client; the cipher-suite being used is steered by the order of the cipher-suites
+     * that the client offers. Note that `ctx` and `ctx_peer` may point to the same context, hence the client's list is set last. */
+    ctx_peer->cipher_suites = server_cipher_suites;
+    ctx->cipher_suites = client_cipher_suites_ticket_first;
+    ctx_peer->ticket_lifetime = 86400;
+    ctx_peer->encrypt_ticket = &et;
+    ctx->save_ticket = &st;
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+    ptls_buffer_init(&decbuf, "", 0);
+
+    /* Full handshake using AES128-GCM-SHA256; the ticket being issued is bound to that cipher-suite. */
+    client = ptls_new(ctx, 0);
+    server = ptls_new(ctx_peer, 1);
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_hs_prop); /* -> CH */
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop); /* CH -> SH..SF,NST */
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+    ok(ptls_get_cipher(server)->id == PTLS_CIPHER_SUITE_AES_128_GCM_SHA256);
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop); /* SH..SF -> CF */
+    ok(ret == 0);
+    ok(consumed < sbuf.off); /* NST remains */
+    nst_off = consumed;
+    consumed = sbuf.off - nst_off;
+    ret = ptls_receive(client, &decbuf, sbuf.base + nst_off, &consumed); /* NST */
+    ok(ret == 0);
+    ok(consumed == sbuf.off - nst_off);
+    ok(decbuf.off == 0);
+    ok(saved_tickets[0].base != NULL);
+    sbuf.off = 0;
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop); /* CF */
+    ok(ret == 0);
+    ok(ptls_handshake_is_complete(server));
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+    ptls_free(client);
+    ptls_free(server);
+
+    /* Resumption attempt, with the client now preferring `hrr_csid` and the server enforcing HRR. */
+    ctx->cipher_suites = client_cipher_suites_hrr_first;
+    client_hs_prop = (ptls_handshake_properties_t){{{{NULL}}}};
+    client_hs_prop.client.session_ticket = saved_tickets[0];
+    server_hs_prop = (ptls_handshake_properties_t){{{{NULL}}}};
+    server_hs_prop.server.enforce_retry = 1;
+    client = ptls_new(ctx, 0);
+    server = ptls_new(ctx_peer, 1);
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_hs_prop); /* -> CH1 */
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    ok(client->client.offered_psk);
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop); /* CH1 -> HRR */
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+    cipher_off = calc_server_hello_cipher_suite_offset(&sbuf);
+    ok(sbuf.base[cipher_off] == (hrr_csid >> 8));
+    ok(sbuf.base[cipher_off + 1] == (hrr_csid & 0xff));
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop); /* HRR -> CH2 */
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    ok(consumed == sbuf.off);
+    sbuf.off = 0;
+    ok(client->client.offered_psk == expect_psk_offered); /* the ticket is offered again only if the hash remains the same */
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop); /* CH2 -> SH..SF,NST */
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+    ok(!ptls_is_psk_handshake(server));
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop); /* SH..SF -> CF */
+    ok(ret == 0);
+    ok(!ptls_is_psk_handshake(client));
+    ok(ptls_get_cipher(client)->id == hrr_csid);
+    sbuf.off = 0;
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop); /* CF */
+    ok(ret == 0);
+    ok(ptls_handshake_is_complete(server));
+    ok(consumed == cbuf.off);
+    ptls_free(client);
+    ptls_free(server);
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
+    ptls_buffer_dispose(&decbuf);
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(saved_tickets); ++i)
+        free(saved_tickets[i].base);
+    memset(saved_tickets, 0, sizeof(saved_tickets));
+    ctx->cipher_suites = client_cipher_suites_orig;
+    ctx_peer->cipher_suites = server_cipher_suites_orig;
+    ctx_peer->ticket_lifetime = 0;
+    ctx_peer->encrypt_ticket = NULL;
+    ctx->save_ticket = NULL;
 }
 
 static void test_hrr_stateless_handshake(void)
@@ -1901,8 +2147,8 @@ static void do_test_pq_retry(int client_prefers_pq, int server_supports_pq, int 
     ok(cbuf.off == consumed);
     ok(decbuf.off == 11 && memcmp(decbuf.base, "hello world", 11) == 0);
 
-    ok(client->key_share->id == expected_group);
-    ok(server->key_share->id == expected_group);
+    ok(ptls_get_negotiated_group(client) == expected_group);
+    ok(ptls_get_negotiated_group(server) == expected_group);
 
     ptls_free(client);
     ptls_free(server);
@@ -2344,6 +2590,8 @@ static void do_test_pre_shared_key(int mode)
     ret = ptls_receive(server, &decbuf, cbuf.base, &consumed);
     ok(ret == 0);
     ok(ptls_handshake_is_complete(server));
+    ok(ptls_get_negotiated_group(client) == 0);
+    ok(ptls_get_negotiated_group(server) == 0);
     ok(consumed == cbuf.off);
     cbuf.off = 0;
     ok(decbuf.off == 3);
@@ -2353,6 +2601,64 @@ Exit:
     ptls_buffer_dispose(&cbuf);
     ptls_buffer_dispose(&sbuf);
     ptls_buffer_dispose(&decbuf);
+    ptls_free(client);
+    ptls_free(server);
+}
+
+static void test_pre_shared_key_cipher_suite_hash_mismatch(int use_hrr)
+{
+    ptls_context_t ctx_client = *ctx;
+    ptls_cipher_suite_t *cipher_suites[] = {find_cipher(ctx, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256),
+                                            find_cipher(ctx, PTLS_CIPHER_SUITE_AES_256_GCM_SHA384), NULL};
+    ptls_handshake_properties_t client_prop = {{{{NULL}}}};
+    ptls_buffer_t cbuf, sbuf;
+    size_t consumed, cipher_off;
+    int ret;
+
+    if (cipher_suites[0] == NULL || cipher_suites[1] == NULL) {
+        note("skipping test because the backend does not provide both sha256 and sha384 TLS 1.3 cipher suites");
+        return;
+    }
+
+    /* the client offers a sha256 PSK while advertising cipher suites of both hashes */
+    ctx_client.cipher_suites = cipher_suites;
+    assert(ctx_client.pre_shared_key.identity.len == 0 && ctx_client.pre_shared_key.secret.len == 0);
+    ctx_client.pre_shared_key.identity = ptls_iovec_init("", 1);
+    ctx_client.pre_shared_key.secret = ptls_iovec_init("hello world", 11);
+    ctx_client.pre_shared_key.hash = cipher_suites[0]->hash;
+
+    /* when testing HRR, have the client send ClientHello without a key share so that the server responds with HRR */
+    if (use_hrr)
+        client_prop.client.negotiate_before_key_exchange = 1;
+
+    ptls_t *client = ptls_new(&ctx_client, 0), *server = ptls_new(&ctx_client, 1);
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_prop);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ok(ret == (use_hrr ? PTLS_ERROR_IN_PROGRESS : 0));
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+
+    /* The server selected the sha256 cipher suite (together with the PSK, unless it is HRR). Rewrite the cipher suite of
+     * ServerHello / HRR to the sha384 one, which the client offered but which cannot be used with the PSK; the client should abort
+     * with illegal_parameter. */
+    cipher_off = calc_server_hello_cipher_suite_offset(&sbuf);
+    ok(sbuf.base[cipher_off] == (PTLS_CIPHER_SUITE_AES_128_GCM_SHA256 >> 8));
+    ok(sbuf.base[cipher_off + 1] == (PTLS_CIPHER_SUITE_AES_128_GCM_SHA256 & 0xff));
+    sbuf.base[cipher_off] = PTLS_CIPHER_SUITE_AES_256_GCM_SHA384 >> 8;
+    sbuf.base[cipher_off + 1] = PTLS_CIPHER_SUITE_AES_256_GCM_SHA384 & 0xff;
+
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_prop);
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
     ptls_free(client);
     ptls_free(server);
 }
@@ -2371,6 +2677,8 @@ static void test_pre_shared_key(void)
     subtest("key-share:negotiate", do_test_pre_shared_key, 4);
 
     subtest("fail:requires-psk-dhe", do_test_pre_shared_key, -1);
+    subtest("fail:cipher-suite-hash-mismatch", test_pre_shared_key_cipher_suite_hash_mismatch, 0);
+    subtest("fail:cipher-suite-hash-mismatch-hrr", test_pre_shared_key_cipher_suite_hash_mismatch, 1);
 }
 
 typedef uint8_t traffic_secrets_t[2 /* is_enc */][4 /* epoch */][PTLS_MAX_DIGEST_SIZE /* octets */];
@@ -3152,8 +3460,13 @@ void test_picotls(void)
     subtest("ech", test_ech);
     subtest("fragmented-message", test_fragmented_message);
     subtest("hrr-cipher-suite-mismatch", test_hrr_cipher_suite_mismatch);
+    subtest("hrr-resumption-cipher-suite-change:same-hash", test_hrr_resumption_cipher_suite_change,
+            PTLS_CIPHER_SUITE_CHACHA20_POLY1305_SHA256);
+    subtest("hrr-resumption-cipher-suite-change:different-hash", test_hrr_resumption_cipher_suite_change,
+            PTLS_CIPHER_SUITE_AES_256_GCM_SHA384);
     subtest("hrr-selected-group-matches-ch1-key-share", test_hrr_selected_group_matches_ch1_key_share);
     subtest("hrr-large-cookie", test_hrr_large_cookie);
+    subtest("plaintext-alert", test_plaintext_alert);
     subtest("handshake", test_all_handshakes);
     subtest("quic", test_quic);
     subtest("legacy-ch", test_legacy_ch);
