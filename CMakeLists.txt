@@ -38,6 +38,7 @@ INCLUDE_DIRECTORIES(
     deps/cifra/src/ext
     deps/cifra/src
     deps/micro-ecc
+    deps/mlkem-native/mlkem
     deps/picotest
     include
     ${CMAKE_CURRENT_BINARY_DIR})
@@ -108,6 +109,7 @@ ADD_LIBRARY(picotls-minicrypto
     ${MINICRYPTO_AEGIS_FILES}
     lib/cifra.c
     lib/cifra/x25519.c
+    lib/cifra/x25519mlkem768.c
     lib/cifra/chacha20.c
     lib/cifra/aes128.c
     lib/cifra/aes256.c
@@ -127,6 +129,7 @@ ADD_EXECUTABLE(test-minicrypto.t
     lib/pembase64.c
     lib/ffx.c
     lib/cifra/x25519.c
+    lib/cifra/x25519mlkem768.c
     lib/cifra/chacha20.c
     lib/cifra/aes128.c
     lib/cifra/aes256.c
@@ -170,6 +173,7 @@ IF (OPENSSL_FOUND AND NOT (OPENSSL_VERSION VERSION_LESS "1.0.1"))
         ${MINICRYPTO_AEGIS_FILES}
         lib/cifra.c
         lib/cifra/x25519.c
+        lib/cifra/x25519mlkem768.c
         lib/cifra/chacha20.c
         lib/cifra/aes128.c
         lib/cifra/aes256.c

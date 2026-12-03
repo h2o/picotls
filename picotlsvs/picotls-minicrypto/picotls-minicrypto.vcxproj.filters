@@ -35,6 +35,9 @@
     <ClCompile Include="..\..\lib\cifra\x25519.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\lib\cifra\x25519mlkem768.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\lib\asn1.c">
       <Filter>Source Files</Filter>
     </ClCompile>
