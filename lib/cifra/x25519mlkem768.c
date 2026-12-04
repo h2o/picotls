@@ -25,7 +25,8 @@
 #include "picotls.h"
 #include "picotls/minicrypto.h"
 
-/* mlkem-native is built as part of this compilation unit using only the portable C code, with a picotls-specific namespace for fallback symbols */
+/* mlkem-native is built as part of this compilation unit using only the portable C code; the namespace covers the symbols that cannot
+ * be made static */
 #define MLK_CONFIG_PARAMETER_SET 768
 #define MLK_CONFIG_NAMESPACE_PREFIX ptls_minicrypto_mlkem768
 #define MLK_CONFIG_EXTERNAL_API_QUALIFIER static
@@ -189,4 +190,5 @@ Exit:
 ptls_key_exchange_algorithm_t ptls_minicrypto_x25519mlkem768 = {.id = PTLS_GROUP_X25519MLKEM768,
                                                                 .name = PTLS_GROUP_NAME_X25519MLKEM768,
                                                                 .create = x25519mlkem768_create,
-                                                                .exchange = x25519mlkem768_exchange};
+                                                                .exchange = x25519mlkem768_exchange,
+                                                                .post_quantum = 1};

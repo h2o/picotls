@@ -146,8 +146,10 @@ static void test_key_exchanges(void)
 
 #if PTLS_OPENSSL_HAVE_X25519MLKEM768
     subtest("X25519MLKEM768", test_key_exchange, &ptls_openssl_x25519mlkem768, &ptls_openssl_x25519mlkem768);
+#if PTLS_MINICRYPTO_HAVE_X25519MLKEM768
     subtest("X25519MLKEM768-to-minicrypto", test_key_exchange, &ptls_openssl_x25519mlkem768, &ptls_minicrypto_x25519mlkem768);
     subtest("X25519MLKEM768-from-minicrypto", test_key_exchange, &ptls_minicrypto_x25519mlkem768, &ptls_openssl_x25519mlkem768);
+#endif
 #endif
 #if PTLS_OPENSSL_HAVE_MLKEM
     subtest("MLKEM512", test_key_exchange, &ptls_openssl_mlkem512, &ptls_openssl_mlkem512);
