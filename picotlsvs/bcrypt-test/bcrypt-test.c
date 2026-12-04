@@ -686,6 +686,108 @@ int test_hash_calc(char const *name1, char const *name2, ptls_hash_algorithm_t *
     return ret;
 }
 
+/* Test of the key exchange functions.
+ * The client side uses `client->create` and `on_exchange`, the server side uses `server->exchange`; both sides must derive the
+ * same secret. When client and server are different implementations (bcrypt and minicrypto), this also verifies the encoding of
+ * the public keys and the byte order of the shared secret.
+ */
+
+int test_key_exchange(char const *client_name, char const *server_name, ptls_key_exchange_algorithm_t *client,
+                      ptls_key_exchange_algorithm_t *server)
+{
+    ptls_key_exchange_context_t *ctx = NULL;
+    ptls_iovec_t server_pubkey = {NULL}, server_secret = {NULL}, client_secret = {NULL};
+    int ret;
+
+    if ((ret = client->create(client, &ctx)) != 0) {
+        printf("For %s -> %s, create fails, ret = %d\n", client_name, server_name, ret);
+        goto Exit;
+    }
+    if ((ret = server->exchange(server, &server_pubkey, &server_secret, ctx->pubkey)) != 0) {
+        printf("For %s -> %s, exchange fails, ret = %d\n", client_name, server_name, ret);
+        goto Exit;
+    }
+    if ((ret = ctx->on_exchange(&ctx, 1, &client_secret, server_pubkey)) != 0) {
+        printf("For %s -> %s, on_exchange fails, ret = %d\n", client_name, server_name, ret);
+        goto Exit;
+    }
+    if (client_secret.len != server_secret.len || memcmp(client_secret.base, server_secret.base, client_secret.len) != 0) {
+        printf("For %s -> %s, client secret does not match server secret\n", client_name, server_name);
+        ret = -1;
+        goto Exit;
+    }
+    printf("For %s -> %s, key exchange test passes.\n", client_name, server_name);
+
+Exit:
+    if (ctx != NULL)
+        ctx->on_exchange(&ctx, 1, NULL, ptls_iovec_init(NULL, 0));
+    free(server_pubkey.base);
+    free(server_secret.base);
+    free(client_secret.base);
+    return ret;
+}
+
+/* Verifies that malformed or invalid public keys of the peer are rejected, by both `exchange` and `on_exchange`. */
+
+int test_key_exchange_reject_one(char const *name, ptls_key_exchange_algorithm_t *algo, char const *what, ptls_iovec_t peerkey)
+{
+    ptls_key_exchange_context_t *ctx = NULL;
+    ptls_iovec_t pubkey = {NULL}, secret = {NULL};
+    int ret = 0;
+
+    if (algo->exchange(algo, &pubkey, &secret, peerkey) == 0) {
+        printf("For %s, exchange accepts %s\n", name, what);
+        ret = -1;
+    }
+    free(pubkey.base);
+    free(secret.base);
+    secret = ptls_iovec_init(NULL, 0);
+
+    if (algo->create(algo, &ctx) != 0) {
+        printf("For %s, create fails\n", name);
+        return -1;
+    }
+    if (ctx->on_exchange(&ctx, 1, &secret, peerkey) == 0) {
+        printf("For %s, on_exchange accepts %s\n", name, what);
+        ret = -1;
+    }
+    free(secret.base);
+
+    return ret;
+}
+
+int test_key_exchange_reject(char const *name, ptls_key_exchange_algorithm_t *algo)
+{
+    ptls_key_exchange_context_t *ctx = NULL;
+    uint8_t bad[1 + 2 * 66];
+    size_t len;
+    int ret = 0;
+
+    /* obtain a valid public key to start from */
+    if (algo->create(algo, &ctx) != 0) {
+        printf("For %s, create fails\n", name);
+        return -1;
+    }
+    len = ctx->pubkey.len;
+    assert(len <= sizeof(bad));
+    memcpy(bad, ctx->pubkey.base, len);
+    ctx->on_exchange(&ctx, 1, NULL, ptls_iovec_init(NULL, 0));
+
+    /* truncated */
+    ret |= test_key_exchange_reject_one(name, algo, "a truncated key", ptls_iovec_init(bad, len - 1));
+    /* not an uncompressed point */
+    bad[0] = 0x02;
+    ret |= test_key_exchange_reject_one(name, algo, "a compressed-point prefix", ptls_iovec_init(bad, len));
+    bad[0] = 0x04;
+    /* not on the curve: flip a bit of Y */
+    bad[len - 1] ^= 0x01;
+    ret |= test_key_exchange_reject_one(name, algo, "a point not on the curve", ptls_iovec_init(bad, len));
+
+    if (ret == 0)
+        printf("For %s, invalid public keys are rejected.\n", name);
+    return ret;
+}
+
 /* Minimal test program for the bcrypt functions.
  * Need to add tests for the SHA256 and SHA384 implementations.
  */
@@ -706,6 +808,16 @@ int main()
 
     ret |= test_hash_calc("bcrypt sha256", "minicrypto sha256", &ptls_bcrypt_sha256, &ptls_minicrypto_sha256);
     ret |= test_hash_calc("bcrypt sha384", "minicrypto sha384", &ptls_bcrypt_sha384, &ptls_minicrypto_sha384);
+
+    ret |= test_key_exchange("bcrypt secp256r1", "bcrypt secp256r1", &ptls_bcrypt_secp256r1, &ptls_bcrypt_secp256r1);
+    ret |= test_key_exchange("bcrypt secp384r1", "bcrypt secp384r1", &ptls_bcrypt_secp384r1, &ptls_bcrypt_secp384r1);
+    ret |= test_key_exchange("bcrypt secp521r1", "bcrypt secp521r1", &ptls_bcrypt_secp521r1, &ptls_bcrypt_secp521r1);
+    ret |= test_key_exchange("bcrypt secp256r1", "minicrypto secp256r1", &ptls_bcrypt_secp256r1, &ptls_minicrypto_secp256r1);
+    ret |= test_key_exchange("minicrypto secp256r1", "bcrypt secp256r1", &ptls_minicrypto_secp256r1, &ptls_bcrypt_secp256r1);
+
+    ret |= test_key_exchange_reject("bcrypt secp256r1", &ptls_bcrypt_secp256r1);
+    ret |= test_key_exchange_reject("bcrypt secp384r1", &ptls_bcrypt_secp384r1);
+    ret |= test_key_exchange_reject("bcrypt secp521r1", &ptls_bcrypt_secp521r1);
 
     exit(ret);
 }
