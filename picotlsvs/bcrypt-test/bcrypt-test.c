@@ -535,6 +535,76 @@ int test_for_size(ptls_aead_algorithm_t *aead, wchar_t *name, wchar_t *chain_mod
     return ret;
 }
 
+/* `ptls_aead_xor_iv` is how applications separate the nonce spaces of two AEAD contexts that share a key, so a payload
+ * encrypted under one perturbation of the static IV must not decrypt under another. */
+int test_xor_iv(ptls_aead_algorithm_t *aead)
+{
+    BYTE key[32];
+    BYTE iv[PTLS_MAX_IV_SIZE];
+    BYTE seq32[4] = {0xa1, 0xb2, 0xc3, 0xd4};
+    BYTE seq32_bad[4] = {0xa2, 0xb3, 0xc4, 0xe5};
+    BYTE authData[9];
+    BYTE data[123];
+    BYTE encrypted[256];
+    BYTE decrypted[256];
+    ptls_aead_context_t *ctx_e = NULL, *ctx_d = NULL;
+    size_t enclen, declen;
+    int ret = 0;
+
+    assert(sizeof(key) >= aead->key_size);
+    assert(sizeof(iv) >= aead->iv_size);
+    assert(sizeof(data) + aead->tag_size <= sizeof(encrypted));
+
+    memset(key, 'k', sizeof(key));
+    memset(iv, 'n', sizeof(iv));
+    memset(authData, 'a', sizeof(authData));
+    memset(data, 'd', sizeof(data));
+
+    ctx_e = ptls_aead_new_direct(aead, 1, key, iv);
+    ctx_d = ptls_aead_new_direct(aead, 0, key, iv);
+
+    if (ctx_e == NULL || ctx_d == NULL) {
+        printf("For %s, cannot create the AEAD contexts\n", aead->name);
+        ret = -1;
+        goto Exit;
+    }
+
+    ptls_aead_xor_iv(ctx_e, seq32, sizeof(seq32));
+    enclen = ptls_aead_encrypt(ctx_e, encrypted, data, sizeof(data), 123, authData, sizeof(authData));
+
+    /* the same perturbation of the static IV decrypts */
+    ptls_aead_xor_iv(ctx_d, seq32, sizeof(seq32));
+    declen = ptls_aead_decrypt(ctx_d, decrypted, encrypted, enclen, 123, authData, sizeof(authData));
+    ptls_aead_xor_iv(ctx_d, seq32, sizeof(seq32));
+
+    if (declen != sizeof(data) || memcmp(data, decrypted, sizeof(data)) != 0) {
+        printf("For %s, decryption under the same xor_iv failed\n", aead->name);
+        ret = -1;
+        goto Exit;
+    }
+
+    /* a different one does not */
+    ptls_aead_xor_iv(ctx_d, seq32_bad, sizeof(seq32_bad));
+    declen = ptls_aead_decrypt(ctx_d, decrypted, encrypted, enclen, 123, authData, sizeof(authData));
+    ptls_aead_xor_iv(ctx_d, seq32_bad, sizeof(seq32_bad));
+
+    if (declen != SIZE_MAX) {
+        printf("For %s, decryption under a different xor_iv returned %d bytes\n", aead->name, (int)declen);
+        ret = -1;
+        goto Exit;
+    }
+
+Exit:
+    if (ctx_e != NULL) {
+        ptls_aead_free(ctx_e);
+    }
+    if (ctx_d != NULL) {
+        ptls_aead_free(ctx_d);
+    }
+
+    return ret;
+}
+
 int test_one_aead(ptls_aead_algorithm_t *aead, wchar_t *name, wchar_t *chain_mode, size_t chain_mode_sz)
 {
     int ret = test_oneshot(aead, name, chain_mode, chain_mode_sz);
@@ -564,6 +634,12 @@ int test_one_aead(ptls_aead_algorithm_t *aead, wchar_t *name, wchar_t *chain_mod
         ret = test_for_size(aead, name, chain_mode, chain_mode_sz);
 
         printf("For %s, test packet sizes returns %d\n", aead->name, ret);
+    }
+
+    if (ret == 0) {
+        ret = test_xor_iv(aead);
+
+        printf("For %s, test xor_iv returns %d\n", aead->name, ret);
     }
 
     return ret;
