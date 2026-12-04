@@ -44,6 +44,14 @@ extern ptls_hash_algorithm_t ptls_bcrypt_sha384;
 
 extern ptls_cipher_suite_t ptls_bcrypt_aes128gcmsha256;
 extern ptls_cipher_suite_t ptls_bcrypt_aes256gcmsha384;
+
+extern ptls_key_exchange_algorithm_t ptls_bcrypt_secp256r1;
+extern ptls_key_exchange_algorithm_t ptls_bcrypt_secp384r1;
+extern ptls_key_exchange_algorithm_t ptls_bcrypt_secp521r1;
+/**
+ * Key exchanges offered by default: secp384r1 and secp521r1 (secp256r1 is excluded, see ptlsbcrypt.c)
+ */
+extern ptls_key_exchange_algorithm_t *ptls_bcrypt_key_exchanges[];
 #endif
 
 #ifdef __cplusplus
