@@ -142,20 +142,20 @@ static void ptls_bcrypt_cipher_transform_ctr(ptls_cipher_context_t *_ctx, void *
                             (ULONG)(ULONG)ctx->super.algo->block_size, &cbResult, 0);
         assert(BCRYPT_SUCCESS(ret));
 
-        if (BCRYPT_SUCCESS(ret)) {
-            for (i = 0; processed < len && i < ctx->super.algo->block_size; i++, processed++) {
-                v_out[processed] = v_in[processed] ^ eiv[i];
-            }
+        if (!BCRYPT_SUCCESS(ret)) {
+            /* do not loop forever; emit zeros for the rest, as the ECB transform does on failure */
+            memset(v_out + processed, 0, len - processed);
+            break;
+        }
 
-            /* Increment the iv block */
-            i = (int)ctx->super.algo->block_size - 1;
-            while (i >= 0) {
-                ctx->bctx.iv[i] += 1;
-                if (ctx->bctx.iv[i] > 0) {
-                    break;
-                }
-                i--;
-            }
+        for (i = 0; processed < len && i < ctx->super.algo->block_size; i++, processed++) {
+            v_out[processed] = v_in[processed] ^ eiv[i];
+        }
+
+        /* Increment the iv block (big-endian counter); `i` is unsigned, so count down without testing `i >= 0` */
+        for (i = ctx->super.algo->block_size; i-- > 0;) {
+            if (++ctx->bctx.iv[i] != 0)
+                break;
         }
     }
 }

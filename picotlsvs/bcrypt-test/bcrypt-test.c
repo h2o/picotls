@@ -643,6 +643,56 @@ int test_cipher_pair(char const *name1, char const *name2, ptls_cipher_algorithm
     return ret;
 }
 
+/* Test of the CTR counter carry: starting from an all-0xff counter, the second block must use an all-zero counter (the carry
+ * propagates through every byte). The keystream of bcrypt is compared with that of minicrypto.
+ */
+
+int test_ctr_counter_wrap(char const *name1, char const *name2, ptls_cipher_algorithm_t *b1, ptls_cipher_algorithm_t *b2)
+{
+    BYTE key[32];
+    BYTE iv[16];
+    BYTE zeros[48];
+    BYTE out1[48];
+    BYTE out2[48];
+    ptls_cipher_context_t *ctx1 = NULL;
+    ptls_cipher_context_t *ctx2 = NULL;
+    int ret = 0;
+
+    assert(sizeof(key) >= b1->key_size);
+    assert(sizeof(iv) == b1->block_size); /* bcrypt CTR declares iv_size as 0 and uses block_size bytes of IV */
+
+    memset(key, 'k', sizeof(key));
+    memset(iv, 0xff, sizeof(iv));
+    memset(zeros, 0, sizeof(zeros));
+    memset(out1, '1', sizeof(out1));
+    memset(out2, '2', sizeof(out2));
+
+    ctx1 = ptls_cipher_new(b1, 1, key);
+    ctx2 = ptls_cipher_new(b2, 1, key);
+    if (ctx1 == NULL || ctx2 == NULL) {
+        ret = -1;
+    } else {
+        ptls_cipher_init(ctx1, iv);
+        ptls_cipher_init(ctx2, iv);
+        /* three blocks: counters ff..ff, 00..00, 00..01 */
+        ptls_cipher_encrypt(ctx1, out1, zeros, sizeof(zeros));
+        ptls_cipher_encrypt(ctx2, out2, zeros, sizeof(zeros));
+        if (memcmp(out1, out2, sizeof(out1)) != 0) {
+            printf("For %s -> %s, keystream differs after the counter wraps\n", name1, name2);
+            ret = -1;
+        } else {
+            printf("For %s -> %s, counter wrap test passes.\n", name1, name2);
+        }
+    }
+
+    if (ctx1 != NULL)
+        ptls_cipher_free(ctx1);
+    if (ctx2 != NULL)
+        ptls_cipher_free(ctx2);
+
+    return ret;
+}
+
 /* Test of the hash functions
  */
 
@@ -801,6 +851,8 @@ int main()
 
     ret |= test_cipher_pair("bcrypt aes128ctr", "minicrypto aes128ctr", &ptls_bcrypt_aes128ctr, &ptls_minicrypto_aes128ctr, 4);
     ret |= test_cipher_pair("bcrypt aes256ctr", "minicrypto aes256ctr", &ptls_bcrypt_aes256ctr, &ptls_minicrypto_aes256ctr, 4);
+    ret |= test_ctr_counter_wrap("bcrypt aes128ctr", "minicrypto aes128ctr", &ptls_bcrypt_aes128ctr, &ptls_minicrypto_aes128ctr);
+    ret |= test_ctr_counter_wrap("bcrypt aes256ctr", "minicrypto aes256ctr", &ptls_bcrypt_aes256ctr, &ptls_minicrypto_aes256ctr);
         
     ret |= test_one_aead(&ptls_bcrypt_aes128gcm, BCRYPT_AES_ALGORITHM, BCRYPT_CHAIN_MODE_GCM, sizeof(BCRYPT_CHAIN_MODE_GCM));
 
