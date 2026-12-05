@@ -3,6 +3,7 @@
 #include <wincompat.h>
 #include <bcrypt.h>
 #include <stdio.h>
+#include <crtdbg.h>
 #include "picotls/ptlsbcrypt.h"
 #include "picotls/minicrypto.h"
 
@@ -686,6 +687,88 @@ int test_hash_calc(char const *name1, char const *name2, ptls_hash_algorithm_t *
     return ret;
 }
 
+static int test_hash_compare(char const *name1, char const *step, ptls_hash_context_t *ctx1, ptls_hash_context_t *ctx2,
+                             ptls_hash_final_mode_t mode, size_t digest_size)
+{
+    BYTE tag1[PTLS_MAX_DIGEST_SIZE];
+    BYTE tag2[PTLS_MAX_DIGEST_SIZE];
+
+    memset(tag1, '1', sizeof(tag1));
+    memset(tag2, '2', sizeof(tag2));
+    ctx1->final(ctx1, tag1, mode);
+    ctx2->final(ctx2, tag2, mode);
+
+    if (memcmp(tag1, tag2, digest_size) != 0) {
+        printf("For %s, %s: hash1 does not match hash2\n", name1, step);
+        return -1;
+    }
+    return 0;
+}
+
+/* Exercise the snapshot, reset and clone operations, comparing each digest with that of a reference implementation.
+ */
+int test_hash_modes(char const *name1, char const *name2, ptls_hash_algorithm_t *h1, ptls_hash_algorithm_t *h2)
+{
+    BYTE data[123];
+    ptls_hash_context_t *ctx1 = NULL, *ctx2 = NULL, *clone1 = NULL, *clone2 = NULL;
+    int ret = 0;
+
+    assert(h1->digest_size == h2->digest_size);
+    assert(h1->digest_size <= PTLS_MAX_DIGEST_SIZE);
+    memset(data, 'd', sizeof(data));
+
+    if ((ctx1 = h1->create()) == NULL || (ctx2 = h2->create()) == NULL) {
+        printf("For %s -> %s, cannot create the hash contexts\n", name1, name2);
+        ret = -1;
+        goto Exit;
+    }
+
+    ctx1->update(ctx1, data, 50);
+    ctx2->update(ctx2, data, 50);
+    if ((ret = test_hash_compare(name1, "snapshot", ctx1, ctx2, PTLS_HASH_FINAL_MODE_SNAPSHOT, h1->digest_size)) != 0)
+        goto Exit;
+
+    /* the snapshot must not disturb the original context */
+    ctx1->update(ctx1, data + 50, 30);
+    ctx2->update(ctx2, data + 50, 30);
+    if ((clone1 = ctx1->clone_(ctx1)) == NULL || (clone2 = ctx2->clone_(ctx2)) == NULL) {
+        printf("For %s -> %s, cannot clone the hash contexts\n", name1, name2);
+        ret = -1;
+        goto Exit;
+    }
+
+    /* the clone and the original must evolve independently */
+    clone1->update(clone1, data + 80, 43);
+    clone2->update(clone2, data + 80, 43);
+    ret = test_hash_compare(name1, "clone", clone1, clone2, PTLS_HASH_FINAL_MODE_FREE, h1->digest_size);
+    clone1 = clone2 = NULL;
+    if (ret != 0)
+        goto Exit;
+    if ((ret = test_hash_compare(name1, "reset", ctx1, ctx2, PTLS_HASH_FINAL_MODE_RESET, h1->digest_size)) != 0)
+        goto Exit;
+
+    /* after the reset, the context starts over */
+    ctx1->update(ctx1, data, sizeof(data));
+    ctx2->update(ctx2, data, sizeof(data));
+    ret = test_hash_compare(name1, "after reset", ctx1, ctx2, PTLS_HASH_FINAL_MODE_FREE, h1->digest_size);
+    ctx1 = ctx2 = NULL;
+    if (ret != 0)
+        goto Exit;
+
+    printf("For %s -> %s, hash snapshot, reset and clone tests pass.\n", name1, name2);
+
+Exit:
+    if (clone1 != NULL)
+        clone1->final(clone1, NULL, PTLS_HASH_FINAL_MODE_FREE);
+    if (clone2 != NULL)
+        clone2->final(clone2, NULL, PTLS_HASH_FINAL_MODE_FREE);
+    if (ctx1 != NULL)
+        ctx1->final(ctx1, NULL, PTLS_HASH_FINAL_MODE_FREE);
+    if (ctx2 != NULL)
+        ctx2->final(ctx2, NULL, PTLS_HASH_FINAL_MODE_FREE);
+    return ret;
+}
+
 /* Minimal test program for the bcrypt functions.
  * Need to add tests for the SHA256 and SHA384 implementations.
  */
@@ -706,6 +789,20 @@ int main()
 
     ret |= test_hash_calc("bcrypt sha256", "minicrypto sha256", &ptls_bcrypt_sha256, &ptls_minicrypto_sha256);
     ret |= test_hash_calc("bcrypt sha384", "minicrypto sha384", &ptls_bcrypt_sha384, &ptls_minicrypto_sha384);
+    ret |= test_hash_modes("bcrypt sha256", "minicrypto sha256", &ptls_bcrypt_sha256, &ptls_minicrypto_sha256);
+    ret |= test_hash_modes("bcrypt sha384", "minicrypto sha384", &ptls_bcrypt_sha384, &ptls_minicrypto_sha384);
+
+#ifdef _DEBUG
+    /* the debug heap detects writes past the end of a block, and leaks */
+    if (!_CrtCheckMemory()) {
+        printf("The heap is corrupted\n");
+        ret = -1;
+    }
+    if (_CrtDumpMemoryLeaks()) {
+        printf("Memory leaks detected\n");
+        ret = -1;
+    }
+#endif
 
     exit(ret);
 }
