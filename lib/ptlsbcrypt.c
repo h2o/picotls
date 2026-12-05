@@ -494,7 +494,7 @@ static int ptls_bcrypt_aead_setup_crypto(ptls_aead_context_t *_ctx, int is_enc, 
     HANDLE hAlgorithm = NULL;
     NTSTATUS ret;
 
-    memset(&ctx->bctx, 0, sizeof(struct ptls_bcrypt_symmetric_param_t));
+    memset(&ctx->bctx, 0, sizeof(ctx->bctx));
 
     ret = BCryptOpenAlgorithmProvider(&hAlgorithm, bcrypt_name, NULL, 0);
 
@@ -605,6 +605,7 @@ static struct st_ptls_bcrypt_hash_context_t *ptls_bcrypt_hash_context_free(struc
         free(ctx->ctx.pbHashObject);
     }
     ptls_clear_memory(&ctx->ctx, sizeof(ctx->ctx));
+    free(ctx);
 
     return NULL;
 }
@@ -682,7 +683,7 @@ static ptls_hash_context_t *ptls_bcrypt_hash_clone(struct st_ptls_hash_context_t
             ret = STATUS_NO_MEMORY;
         } else {
             clone_ctx->ctx.hHash = NULL;
-            ptls_clear_memory(&clone_ctx->ctx.pbHashObject, clone_ctx->ctx.cbHashObject);
+            ptls_clear_memory(clone_ctx->ctx.pbHashObject, clone_ctx->ctx.cbHashObject);
             ret = BCryptDuplicateHash(ctx->ctx.hHash, &clone_ctx->ctx.hHash, clone_ctx->ctx.pbHashObject,
                                       clone_ctx->ctx.cbHashObject, 0);
         }
