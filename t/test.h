@@ -109,7 +109,8 @@ extern struct st_ptls_ffx_test_variants_t ffx_variants[7];
 void test_key_exchange(ptls_key_exchange_algorithm_t *client, ptls_key_exchange_algorithm_t *server);
 void test_picotls(void);
 
-void test_hpke(ptls_hpke_kem_t **all_kems, ptls_hpke_cipher_suite_t **all_ciphers);
+typedef int (*test_hpke_load_private_key_t)(ptls_key_exchange_context_t **ctx, ptls_hpke_kem_t *kem, ptls_iovec_t sk);
+void test_hpke(ptls_hpke_kem_t **kems, ptls_hpke_cipher_suite_t **ciphers, test_hpke_load_private_key_t load_private_key);
 
 void test_quiclb(ptls_cipher_algorithm_t *algo);
 
