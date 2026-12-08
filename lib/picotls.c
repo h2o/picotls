@@ -4746,7 +4746,7 @@ static int server_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
         });
     }
     /* If the HelloRetryRequest selected a group, the second ClientHello must offer a key share for that group (RFC 9846 Section
-     * 4.1.2). `tls->key_share` retains the group that the server has selected; see below. */
+     * 4.2.2, 4.3.8). `tls->key_share` retains the group that the server has selected; see below. */
     if (is_second_flight && tls->key_share != NULL && key_share.algorithm != tls->key_share) {
         ret = PTLS_ALERT_ILLEGAL_PARAMETER;
         goto Exit;
