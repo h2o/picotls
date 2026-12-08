@@ -23,157 +23,405 @@
 #include "wincompat.h"
 #endif
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "picotls.h"
 #include "../deps/picotest/picotest.h"
 #include "test.h"
 #include "../lib/hpke.c"
 
-static ptls_hpke_kem_t *test_kem;
-static ptls_hpke_cipher_suite_t *test_cipher;
-
-void test_one_hpke(void)
+/**
+ * Runs an RFC 9180 Appendix A base-mode test vector as the receiver: loads skRm, decapsulates `enc`, and opens the ciphertexts.
+ * The sender side is covered by `test_round_trip` against the receiver tested here. All the vectors share the same info,
+ * plaintext, and sequence numbers, and the AAD of each encryption is "Count-<seq>".
+ */
+static void test_vector(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, test_hpke_load_private_key_t load_private_key,
+                        const char *skRm, const char *enc, const char *const ct[6])
 {
-    static const uint8_t cleartext[] = {0x42, 0x65, 0x61, 0x75, 0x74, 0x79, 0x20, 0x69, 0x73, 0x20, 0x74, 0x72, 0x75, 0x74, 0x68,
-                                        0x2c, 0x20, 0x74, 0x72, 0x75, 0x74, 0x68, 0x20, 0x62, 0x65, 0x61, 0x75, 0x74, 0x79},
-                         info[] = {0x4f, 0x64, 0x65, 0x20, 0x6f, 0x6e, 0x20, 0x61, 0x20, 0x47,
-                                   0x72, 0x65, 0x63, 0x69, 0x61, 0x6e, 0x20, 0x55, 0x72, 0x6e},
-                         aad[2][7] = {{0x43, 0x6f, 0x75, 0x6e, 0x74, 0x2d, 0x30}, {0x43, 0x6f, 0x75, 0x6e, 0x74, 0x2d, 0x31}};
-    static const struct {
-        struct {
-            uint16_t kem;
-            uint16_t kdf;
-            uint16_t aead;
-        } id;
-        struct {
-            uint8_t bytes[65];
-            size_t len;
-        } server_pubkey, client_pubkey, dh;
-        uint8_t expected_secret[PTLS_MAX_DIGEST_SIZE];
-        uint8_t expected_ciphertext[2][sizeof(cleartext) + 32 /* max tag size */];
-    } all[] =
-        {{.id = {PTLS_HPKE_KEM_X25519_SHA256, PTLS_HPKE_HKDF_SHA256, PTLS_HPKE_AEAD_AES_128_GCM},
-          .server_pubkey = {{0x39, 0x48, 0xcf, 0xe0, 0xad, 0x1d, 0xdb, 0x69, 0x5d, 0x78, 0x0e, 0x59, 0x07, 0x71, 0x95, 0xda,
-                             0x6c, 0x56, 0x50, 0x6b, 0x02, 0x73, 0x29, 0x79, 0x4a, 0xb0, 0x2b, 0xca, 0x80, 0x81, 0x5c, 0x4d},
-                            32},
-          .client_pubkey = {{0x37, 0xfd, 0xa3, 0x56, 0x7b, 0xdb, 0xd6, 0x28, 0xe8, 0x86, 0x68, 0xc3, 0xc8, 0xd7, 0xe9, 0x7d,
-                             0x1d, 0x12, 0x53, 0xb6, 0xd4, 0xea, 0x6d, 0x44, 0xc1, 0x50, 0xf7, 0x41, 0xf1, 0xbf, 0x44, 0x31},
-                            32},
-          .dh = {{0xb3, 0xb5, 0xc1, 0x9e, 0xab, 0x3f, 0x08, 0x8a, 0xc1, 0x8f, 0x23, 0xf7, 0x74, 0xff, 0x64, 0x14,
-                  0xba, 0x4f, 0xde, 0x45, 0x40, 0x4d, 0x10, 0x08, 0x5e, 0xfc, 0x3e, 0x4d, 0xc9, 0xc7, 0x2e, 0x35},
-                 32},
-          .expected_secret = {0xfe, 0x0e, 0x18, 0xc9, 0xf0, 0x24, 0xce, 0x43, 0x79, 0x9a, 0xe3, 0x93, 0xc7, 0xe8, 0xfe, 0x8f,
-                              0xce, 0x9d, 0x21, 0x88, 0x75, 0xe8, 0x22, 0x7b, 0x01, 0x87, 0xc0, 0x4e, 0x7d, 0x2e, 0xa1, 0xfc},
-          .expected_ciphertext = {{0xf9, 0x38, 0x55, 0x8b, 0x5d, 0x72, 0xf1, 0xa2, 0x38, 0x10, 0xb4, 0xbe, 0x2a, 0xb4, 0xf8,
-                                   0x43, 0x31, 0xac, 0xc0, 0x2f, 0xc9, 0x7b, 0xab, 0xc5, 0x3a, 0x52, 0xae, 0x82, 0x18, 0xa3,
-                                   0x55, 0xa9, 0x6d, 0x87, 0x70, 0xac, 0x83, 0xd0, 0x7b, 0xea, 0x87, 0xe1, 0x3c, 0x51, 0x2a},
-                                  {0xaf, 0x2d, 0x7e, 0x9a, 0xc9, 0xae, 0x7e, 0x27, 0x0f, 0x46, 0xba, 0x1f, 0x97, 0x5b, 0xe5,
-                                   0x3c, 0x09, 0xf8, 0xd8, 0x75, 0xbd, 0xc8, 0x53, 0x54, 0x58, 0xc2, 0x49, 0x4e, 0x8a, 0x6e,
-                                   0xab, 0x25, 0x1c, 0x03, 0xd0, 0xc2, 0x2a, 0x56, 0xb8, 0xca, 0x42, 0xc2, 0x06, 0x3b, 0x84}}},
-         {.id = {PTLS_HPKE_KEM_P256_SHA256, PTLS_HPKE_HKDF_SHA256, PTLS_HPKE_AEAD_AES_128_GCM},
-          .server_pubkey = {{0x04, 0xfe, 0x8c, 0x19, 0xce, 0x09, 0x05, 0x19, 0x1e, 0xbc, 0x29, 0x8a, 0x92, 0x45, 0x79, 0x25, 0x31,
-                             0xf2, 0x6f, 0x0c, 0xec, 0xe2, 0x46, 0x06, 0x39, 0xe8, 0xbc, 0x39, 0xcb, 0x7f, 0x70, 0x6a, 0x82, 0x6a,
-                             0x77, 0x9b, 0x4c, 0xf9, 0x69, 0xb8, 0xa0, 0xe5, 0x39, 0xc7, 0xf6, 0x2f, 0xb3, 0xd3, 0x0a, 0xd6, 0xaa,
-                             0x8f, 0x80, 0xe3, 0x0f, 0x1d, 0x12, 0x8a, 0xaf, 0xd6, 0x8a, 0x2c, 0xe7, 0x2e, 0xa0},
-                            65},
-          .client_pubkey = {{0x04, 0xa9, 0x27, 0x19, 0xc6, 0x19, 0x5d, 0x50, 0x85, 0x10, 0x4f, 0x46, 0x9a, 0x8b, 0x98, 0x14, 0xd5,
-                             0x83, 0x8f, 0xf7, 0x2b, 0x60, 0x50, 0x1e, 0x2c, 0x44, 0x66, 0xe5, 0xe6, 0x7b, 0x32, 0x5a, 0xc9, 0x85,
-                             0x36, 0xd7, 0xb6, 0x1a, 0x1a, 0xf4, 0xb7, 0x8e, 0x5b, 0x7f, 0x95, 0x1c, 0x09, 0x00, 0xbe, 0x86, 0x3c,
-                             0x40, 0x3c, 0xe6, 0x5c, 0x9b, 0xfc, 0xb9, 0x38, 0x26, 0x57, 0x22, 0x2d, 0x18, 0xc4},
-                            65},
-          .dh = {{0x13, 0xf9, 0x18, 0x52, 0x94, 0x58, 0xd2, 0x54, 0x25, 0x31, 0x40, 0x68, 0x88, 0xc8, 0xa6, 0xd4,
-                  0xea, 0x7f, 0xf4, 0x73, 0xa6, 0xf4, 0xdb, 0x45, 0x2a, 0xc3, 0xc4, 0xae, 0x1d, 0x01, 0xce, 0xa1},
-                 32},
-          .expected_secret = {0xc0, 0xd2, 0x6a, 0xea, 0xb5, 0x36, 0x60, 0x9a, 0x57, 0x2b, 0x07, 0x69, 0x5d, 0x93, 0x3b, 0x58,
-                              0x9d, 0xcf, 0x36, 0x3f, 0xf9, 0xd9, 0x3c, 0x93, 0xad, 0xea, 0x53, 0x7a, 0xea, 0xbb, 0x8c, 0xb8},
-          .expected_ciphertext = {{0x5a, 0xd5, 0x90, 0xbb, 0x8b, 0xaa, 0x57, 0x7f, 0x86, 0x19, 0xdb, 0x35, 0xa3, 0x63, 0x11,
-                                   0x22, 0x6a, 0x89, 0x6e, 0x73, 0x42, 0xa6, 0xd8, 0x36, 0xd8, 0xb7, 0xbc, 0xd2, 0xf2, 0x0b,
-                                   0x6c, 0x7f, 0x90, 0x76, 0xac, 0x23, 0x2e, 0x3a, 0xb2, 0x52, 0x3f, 0x39, 0x51, 0x34, 0x34},
-                                  {0xfa, 0x6f, 0x03, 0x7b, 0x47, 0xfc, 0x21, 0x82, 0x6b, 0x61, 0x01, 0x72, 0xca, 0x96, 0x37,
-                                   0xe8, 0x2d, 0x6e, 0x58, 0x01, 0xeb, 0x31, 0xcb, 0xd3, 0x74, 0x82, 0x71, 0xaf, 0xfd, 0x4e,
-                                   0xcb, 0x06, 0x64, 0x6e, 0x03, 0x29, 0xcb, 0xdf, 0x3c, 0x3c, 0xd6, 0x55, 0xb2, 0x8e, 0x82}}},
-         {.id = {PTLS_HPKE_KEM_P256_SHA256, PTLS_HPKE_HKDF_SHA512, PTLS_HPKE_AEAD_AES_128_GCM},
-          .server_pubkey = {{0x04, 0x08, 0x5a, 0xa5, 0xb6, 0x65, 0xdc, 0x38, 0x26, 0xf9, 0x65, 0x0c, 0xcb, 0xcc, 0x47, 0x1b, 0xe2,
-                             0x68, 0xc8, 0xad, 0xa8, 0x66, 0x42, 0x2f, 0x73, 0x9e, 0x2d, 0x53, 0x1d, 0x4a, 0x88, 0x18, 0xa9, 0x46,
-                             0x6b, 0xc6, 0xb4, 0x49, 0x35, 0x70, 0x96, 0x23, 0x29, 0x19, 0xec, 0x4f, 0xe9, 0x07, 0x0c, 0xcb, 0xac,
-                             0x4a, 0xac, 0x30, 0xf4, 0xa1, 0xa5, 0x3e, 0xfc, 0xf7, 0xaf, 0x90, 0x61, 0x0e, 0xdd},
-                            65},
-          .client_pubkey = {{0x04, 0x93, 0xed, 0x86, 0x73, 0x5b, 0xdf, 0xb9, 0x78, 0xcc, 0x05, 0x5c, 0x98, 0xb4, 0x56, 0x95, 0xad,
-                             0x7c, 0xe6, 0x1c, 0xe7, 0x48, 0xf4, 0xdd, 0x63, 0xc5, 0x25, 0xa3, 0xb8, 0xd5, 0x3a, 0x15, 0x56, 0x5c,
-                             0x68, 0x97, 0x88, 0x80, 0x70, 0x07, 0x0c, 0x15, 0x79, 0xdb, 0x1f, 0x86, 0xaa, 0xa5, 0x6d, 0xeb, 0x82,
-                             0x97, 0xe6, 0x4d, 0xb7, 0xe8, 0x92, 0x4e, 0x72, 0x86, 0x6f, 0x9a, 0x47, 0x25, 0x80},
-                            65},
-          .dh = {{0x00, 0x63, 0x70, 0x63, 0x7d, 0xb3, 0x7e, 0xf6, 0x8f, 0x3a, 0x55, 0x0b, 0x9a, 0xba, 0xb6, 0xa4,
-                  0xb9, 0xa3, 0x4a, 0x16, 0x8f, 0x34, 0x29, 0x26, 0xda, 0x14, 0x25, 0xa1, 0x68, 0x49, 0xa0, 0x95},
-                 32},
-          .expected_secret = {0x02, 0xf5, 0x84, 0x73, 0x63, 0x90, 0xfc, 0x93, 0xf5, 0xb4, 0xad, 0x03, 0x98, 0x26, 0xa3, 0xfa,
-                              0x08, 0xe9, 0x91, 0x1b, 0xd1, 0x21, 0x5a, 0x3d, 0xb8, 0xe8, 0x79, 0x1b, 0xa5, 0x33, 0xca, 0xfd},
-          .expected_ciphertext = {{0xd3, 0xcf, 0x49, 0x84, 0x93, 0x14, 0x84, 0xa0, 0x80, 0xf7, 0x4c, 0x1b, 0xb2, 0xa6, 0x78,
-                                   0x27, 0x00, 0xdc, 0x1f, 0xef, 0x9a, 0xbe, 0x84, 0x42, 0xe4, 0x4a, 0x6f, 0x09, 0x04, 0x4c,
-                                   0x88, 0x90, 0x72, 0x00, 0xb3, 0x32, 0x00, 0x35, 0x43, 0x75, 0x4e, 0xb5, 0x19, 0x17, 0xba},
-                                  {0xd1, 0x44, 0x14, 0x55, 0x5a, 0x47, 0x26, 0x9d, 0xfe, 0xad, 0x9f, 0xbf, 0x26, 0xab, 0xb3,
-                                   0x03, 0x36, 0x5e, 0x40, 0x70, 0x9a, 0x4e, 0xd1, 0x6e, 0xae, 0xfe, 0x1f, 0x20, 0x70, 0xf1,
-                                   0xdd, 0xeb, 0x1b, 0xdd, 0x94, 0xd9, 0xe4, 0x11, 0x86, 0xf1, 0x24, 0xe0, 0xac, 0xc6, 0x2d}}},
-         {{0}}},
-      *test;
+    static const char info[] = "Ode on a Grecian Urn", pt[] = "Beauty is truth, truth beauty";
+    static const uint64_t seqs[] = {0, 1, 2, 4, 255, 256};
+    ptls_key_exchange_context_t *keyex;
+    ptls_aead_context_t *aead;
     int ret;
 
-    /* find the corresponding test vector or bail out if not found */
-    for (test = all;
-         !(test->id.kem == test_kem->id && test->id.kdf == test_cipher->id.kdf && test->id.aead == test_cipher->id.aead); ++test) {
-        if (test->id.kem == 0) {
-            note("no test vector for given kem / cipher");
-            return;
+    ret = load_private_key(&keyex, kem, ptls_iovec_init(skRm, 32 /* Nsk of X25519 and P-256 */));
+    ok(ret == 0);
+    if (ret != 0)
+        return;
+
+    /* Nenc is the size of the public key (DHKEM) */
+    ret = ptls_hpke_setup_base_r(kem, cipher, keyex, &aead, ptls_iovec_init(enc, keyex->pubkey.len),
+                                 ptls_iovec_init(info, sizeof(info) - 1));
+    ok(ret == 0);
+    if (ret == 0) {
+        for (size_t i = 0; i < PTLS_ELEMENTSOF(seqs); ++i) {
+            char aad[32];
+            uint8_t decrypted[sizeof(pt) - 1];
+            snprintf(aad, sizeof(aad), "Count-%" PRIu64, seqs[i]);
+            size_t ptlen =
+                ptls_aead_decrypt(aead, decrypted, ct[i], sizeof(pt) - 1 + cipher->aead->tag_size, seqs[i], aad, strlen(aad));
+            if (ptlen != sizeof(pt) - 1 || memcmp(decrypted, pt, sizeof(pt) - 1) != 0)
+                note("failed to decrypt seq %" PRIu64, seqs[i]);
+            ok(ptlen == sizeof(pt) - 1);
+            ok(memcmp(decrypted, pt, sizeof(pt) - 1) == 0);
         }
+        ptls_aead_free(aead);
     }
 
-    { /* derivation from DH shared secret */
-        uint8_t secret[PTLS_MAX_DIGEST_SIZE];
-        ret = dh_derive(test_kem, secret, ptls_iovec_init(test->client_pubkey.bytes, test->client_pubkey.len),
-                        ptls_iovec_init(test->server_pubkey.bytes, test->server_pubkey.len),
-                        ptls_iovec_init(test->dh.bytes, test->dh.len));
-        ok(ret == 0);
-        ok(memcmp(secret, test->expected_secret, test_kem->hash->digest_size) == 0);
-    }
-
-    { /* encryption */
-        ptls_aead_context_t *enc;
-        uint8_t ciphertext[sizeof(cleartext) + 32];
-        ret = key_schedule(test_kem, test_cipher, &enc, 1, test->expected_secret, ptls_iovec_init(info, sizeof(info)));
-        ok(ret == 0);
-        for (uint64_t seq = 0; seq < 2; ++seq) {
-            ptls_aead_encrypt(enc, ciphertext, cleartext, sizeof(cleartext), seq, aad[seq], sizeof(aad[seq]));
-            ok(memcmp(ciphertext, test->expected_ciphertext[seq], sizeof(cleartext) + test_cipher->aead->tag_size) == 0);
-        }
-        ptls_aead_free(enc);
-    }
-
-    { /* decryption */
-        ptls_aead_context_t *dec;
-        uint8_t text_recovered[sizeof(cleartext)];
-        ret = key_schedule(test_kem, test_cipher, &dec, 0, test->expected_secret, ptls_iovec_init(info, sizeof(info)));
-        ok(ret == 0);
-        for (uint64_t seq = 0; seq < 2; ++seq) {
-            ok(ptls_aead_decrypt(dec, text_recovered, test->expected_ciphertext[seq],
-                                 sizeof(text_recovered) + test_cipher->aead->tag_size, seq, aad[seq],
-                                 sizeof(aad[seq])) == sizeof(cleartext));
-            ok(memcmp(text_recovered, cleartext, sizeof(cleartext)) == 0);
-        }
-        ptls_aead_free(dec);
-    }
+    keyex->on_exchange(&keyex, 1, NULL, ptls_iovec_init(NULL, 0));
 }
 
-void test_hpke(ptls_hpke_kem_t **all_kems, ptls_hpke_cipher_suite_t **all_ciphers)
+/* RFC 9180 Appendix A.1.1: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM */
+static void test_rfc9180_a1(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, test_hpke_load_private_key_t load_private_key)
 {
+    test_vector(
+        kem, cipher, load_private_key,
+        "\x46\x12\xc5\x50\x26\x3f\xc8\xad\x58\x37\x5d\xf3\xf5\x57\xaa\xc5\x31\xd2\x68\x50\x90\x3e\x55\xa9\xf2\x3f\x21\xd8"
+        "\x53\x4e\x8a\xc8",
+        "\x37\xfd\xa3\x56\x7b\xdb\xd6\x28\xe8\x86\x68\xc3\xc8\xd7\xe9\x7d\x1d\x12\x53\xb6\xd4\xea\x6d\x44\xc1\x50\xf7\x41"
+        "\xf1\xbf\x44\x31",
+        (const char *const[]){
+            "\xf9\x38\x55\x8b\x5d\x72\xf1\xa2\x38\x10\xb4\xbe\x2a\xb4\xf8\x43\x31\xac\xc0\x2f\xc9\x7b\xab\xc5\x3a\x52\xae\x82"
+            "\x18\xa3\x55\xa9\x6d\x87\x70\xac\x83\xd0\x7b\xea\x87\xe1\x3c\x51\x2a",
+            "\xaf\x2d\x7e\x9a\xc9\xae\x7e\x27\x0f\x46\xba\x1f\x97\x5b\xe5\x3c\x09\xf8\xd8\x75\xbd\xc8\x53\x54\x58\xc2\x49\x4e"
+            "\x8a\x6e\xab\x25\x1c\x03\xd0\xc2\x2a\x56\xb8\xca\x42\xc2\x06\x3b\x84",
+            "\x49\x8d\xfc\xab\xd9\x2e\x8a\xce\xdc\x28\x1e\x85\xaf\x1c\xb4\xe3\xe3\x1c\x7d\xc3\x94\xa1\xca\x20\xe1\x73\xcb\x72"
+            "\x51\x64\x91\x58\x8d\x96\xa1\x9a\xd4\xa6\x83\x51\x89\x73\xdc\xc1\x80",
+            "\x58\x3b\xd3\x2b\xc6\x7a\x59\x94\xbb\x8c\xea\xca\x81\x3d\x36\x9b\xca\x7b\x2a\x42\x40\x8c\xdd\xef\x5e\x22\xf8\x80"
+            "\xb6\x31\x21\x5a\x09\xfc\x00\x12\xbc\x69\xfc\xca\xa2\x51\xc0\x24\x6d",
+            "\x71\x75\xdb\x97\x17\x96\x40\x58\x64\x0a\x3a\x11\xfb\x90\x07\x94\x1a\x5d\x17\x57\xfd\xa1\xa6\x93\x5c\x80\x5c\x21"
+            "\xaf\x32\x50\x5b\xf1\x06\xde\xef\xec\x4a\x49\xac\x38\xd7\x1c\x9e\x0a",
+            "\x95\x7f\x98\x00\x54\x2b\x0b\x88\x91\xba\xdb\x02\x6d\x79\xcc\x54\x59\x7c\xb2\xd2\x25\xb5\x4c\x00\xc5\x23\x8c\x25"
+            "\xd0\x5c\x30\xe3\xfb\xed\xa9\x7d\x2e\x0e\x1a\xba\x48\x3a\x2d\xf9\xf2"});
+}
 
-    for (ptls_hpke_kem_t **kem = all_kems; *kem != NULL; ++kem) {
-        for (ptls_hpke_cipher_suite_t **cipher = all_ciphers; *cipher != NULL; ++cipher) {
+/* RFC 9180 Appendix A.2.1: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305 */
+static void test_rfc9180_a2(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, test_hpke_load_private_key_t load_private_key)
+{
+    test_vector(
+        kem, cipher, load_private_key,
+        "\x80\x57\x99\x1e\xef\x8f\x1f\x1a\xf1\x8f\x4a\x94\x91\xd1\x6a\x1c\xe3\x33\xf6\x95\xd4\xdb\x8e\x38\xda\x75\x97\x5c"
+        "\x44\x78\xe0\xfb",
+        "\x1a\xfa\x08\xd3\xde\xc0\x47\xa6\x43\x88\x51\x63\xf1\x18\x04\x76\xfa\x7d\xdb\x54\xc6\xa8\x02\x9e\xa3\x3f\x95\x79"
+        "\x6b\xf2\xac\x4a",
+        (const char *const[]){
+            "\x1c\x52\x50\xd8\x03\x4e\xc2\xb7\x84\xba\x2c\xfd\x69\xdb\xdb\x8a\xf4\x06\xcf\xe3\xff\x93\x8e\x13\x1f\x0d\xef\x8c"
+            "\x8b\x60\xb4\xdb\x21\x99\x3c\x62\xce\x81\x88\x3d\x2d\xd1\xb5\x1a\x28",
+            "\x6b\x53\xc0\x51\xe4\x19\x9c\x51\x8d\xe7\x95\x94\xe1\xc4\xab\x18\xb9\x6f\x08\x15\x49\xd4\x5c\xe0\x15\xbe\x00\x20"
+            "\x90\xbb\x11\x9e\x85\x28\x53\x37\xcc\x95\xba\x5f\x59\x99\x2d\xc9\x8c",
+            "\x71\x14\x6b\xd6\x79\x5c\xcc\x9c\x49\xce\x25\xdd\xa1\x12\xa4\x8f\x20\x2a\xd2\x20\x55\x95\x02\xce\xf1\xf3\x42\x71"
+            "\xe0\xcb\x4b\x02\xb4\xf1\x0e\xca\xc6\xf4\x8c\x32\xf8\x78\xfa\xe8\x6b",
+            "\x63\x35\x7a\x2a\xa2\x91\xf5\xa4\xe5\xf2\x7d\xb6\xba\xa2\xaf\x8c\xf7\x74\x27\xc7\xc1\xa9\x09\xe0\xb3\x72\x14\xdd"
+            "\x47\xdb\x12\x2b\xb1\x53\x49\x5f\xf0\xb0\x2e\x9e\x54\xa5\x0d\xbe\x16",
+            "\x18\xab\x93\x9d\x63\xdd\xec\x9f\x6a\xc2\xb6\x0d\x61\xd3\x6a\x73\x75\xd2\x07\x0c\x9b\x68\x38\x61\x11\x07\x57\x06"
+            "\x2c\x52\xb8\x88\x0a\x5f\x6b\x39\x36\xda\x9c\xd6\xc2\x3e\xf2\xa9\x5c",
+            "\x7a\x4a\x13\xe9\xef\x23\x97\x8e\x2c\x52\x0f\xd4\xd2\xe7\x57\x51\x4a\xe1\x60\xcd\x0c\xd0\x5e\x55\x6e\xf6\x92\x37"
+            "\x0c\xa5\x30\x76\x21\x4c\x0c\x40\xd4\xc7\x28\xd6\xed\x9e\x72\x7a\x5b"});
+}
+
+/* RFC 9180 Appendix A.3.1: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-128-GCM */
+static void test_rfc9180_a3(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, test_hpke_load_private_key_t load_private_key)
+{
+    test_vector(
+        kem, cipher, load_private_key,
+        "\xf3\xce\x7f\xda\xe5\x7e\x1a\x31\x0d\x87\xf1\xeb\xbd\xe6\xf3\x28\xbe\x0a\x99\xcd\xbc\xad\xf4\xd6\x58\x9c\xf2\x9d"
+        "\xe4\xb8\xff\xd2",
+        "\x04\xa9\x27\x19\xc6\x19\x5d\x50\x85\x10\x4f\x46\x9a\x8b\x98\x14\xd5\x83\x8f\xf7\x2b\x60\x50\x1e\x2c\x44\x66\xe5"
+        "\xe6\x7b\x32\x5a\xc9\x85\x36\xd7\xb6\x1a\x1a\xf4\xb7\x8e\x5b\x7f\x95\x1c\x09\x00\xbe\x86\x3c\x40\x3c\xe6\x5c\x9b"
+        "\xfc\xb9\x38\x26\x57\x22\x2d\x18\xc4",
+        (const char *const[]){
+            "\x5a\xd5\x90\xbb\x8b\xaa\x57\x7f\x86\x19\xdb\x35\xa3\x63\x11\x22\x6a\x89\x6e\x73\x42\xa6\xd8\x36\xd8\xb7\xbc\xd2"
+            "\xf2\x0b\x6c\x7f\x90\x76\xac\x23\x2e\x3a\xb2\x52\x3f\x39\x51\x34\x34",
+            "\xfa\x6f\x03\x7b\x47\xfc\x21\x82\x6b\x61\x01\x72\xca\x96\x37\xe8\x2d\x6e\x58\x01\xeb\x31\xcb\xd3\x74\x82\x71\xaf"
+            "\xfd\x4e\xcb\x06\x64\x6e\x03\x29\xcb\xdf\x3c\x3c\xd6\x55\xb2\x8e\x82",
+            "\x89\x5c\xab\xfa\xc5\x0c\xe6\xc6\xeb\x02\xff\xe6\xc0\x48\xbf\x53\xb7\xf7\xbe\x9a\x91\xfc\x55\x94\x02\xcb\xc5\xb8"
+            "\xdc\xae\xb5\x2b\x2c\xcc\x93\xe4\x66\xc2\x8f\xb5\x5f\xed\x7a\x7f\xec",
+            "\x87\x87\x49\x1e\xe8\xdf\x99\xbc\x99\xa2\x46\xc4\xb3\x21\x6d\x3d\x57\xab\x50\x76\xe1\x8f\xa2\x71\x33\xf5\x20\x70"
+            "\x3b\xc7\x0e\xc9\x99\xdd\x36\xce\x04\x2e\x44\xf0\xc3\x16\x9a\x6a\x8f",
+            "\x2a\xd7\x1c\x85\xbf\x3f\x45\xc6\xec\xa3\x01\x42\x62\x89\x85\x4b\x31\x44\x8b\xcf\x8a\x8c\xcb\x1d\xee\xf3\xeb\xd8"
+            "\x7f\x60\x84\x8a\xa5\x3c\x53\x8c\x30\xa4\xda\xc7\x1d\x61\x9e\xe2\xcd",
+            "\x10\xf1\x79\x68\x6a\xa2\xca\xec\x17\x58\xc8\xe5\x54\x51\x3f\x16\x47\x2b\xd0\xa1\x1e\x2a\x90\x7d\xde\x0b\x21\x2c"
+            "\xbe\x87\xd7\x4f\x36\x7f\x8f\xfe\x5e\x41\xcd\x3e\x99\x62\xa6\xaf\xb2"});
+}
+
+/* RFC 9180 Appendix A.4.1: DHKEM(P-256, HKDF-SHA256), HKDF-SHA512, AES-128-GCM */
+static void test_rfc9180_a4(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, test_hpke_load_private_key_t load_private_key)
+{
+    test_vector(
+        kem, cipher, load_private_key,
+        "\x3a\xc8\x53\x0a\xd1\xb0\x18\x85\x96\x0f\xab\x38\xcf\x3c\xdc\x4f\x7a\xef\x12\x1e\xaa\x23\x9f\x22\x26\x23\x61\x4b"
+        "\x40\x79\xfb\x38",
+        "\x04\x93\xed\x86\x73\x5b\xdf\xb9\x78\xcc\x05\x5c\x98\xb4\x56\x95\xad\x7c\xe6\x1c\xe7\x48\xf4\xdd\x63\xc5\x25\xa3"
+        "\xb8\xd5\x3a\x15\x56\x5c\x68\x97\x88\x80\x70\x07\x0c\x15\x79\xdb\x1f\x86\xaa\xa5\x6d\xeb\x82\x97\xe6\x4d\xb7\xe8"
+        "\x92\x4e\x72\x86\x6f\x9a\x47\x25\x80",
+        (const char *const[]){
+            "\xd3\xcf\x49\x84\x93\x14\x84\xa0\x80\xf7\x4c\x1b\xb2\xa6\x78\x27\x00\xdc\x1f\xef\x9a\xbe\x84\x42\xe4\x4a\x6f\x09"
+            "\x04\x4c\x88\x90\x72\x00\xb3\x32\x00\x35\x43\x75\x4e\xb5\x19\x17\xba",
+            "\xd1\x44\x14\x55\x5a\x47\x26\x9d\xfe\xad\x9f\xbf\x26\xab\xb3\x03\x36\x5e\x40\x70\x9a\x4e\xd1\x6e\xae\xfe\x1f\x20"
+            "\x70\xf1\xdd\xeb\x1b\xdd\x94\xd9\xe4\x11\x86\xf1\x24\xe0\xac\xc6\x2d",
+            "\x9b\xba\x13\x6c\xad\xe5\xc4\x06\x97\x07\xba\x91\xa6\x19\x32\xe2\xcb\xed\xda\x2d\x9c\x7b\xdc\x33\x51\x5a\xa0\x1d"
+            "\xd0\xe0\xf7\xe9\xd3\x57\x9b\xf4\x01\x6d\xec\x37\xda\x4a\xaf\xa8\x00",
+            "\xa5\x31\xc0\x65\x53\x42\xbe\x01\x3b\xf3\x21\x12\x95\x1f\x8d\xf1\xda\x64\x36\x02\xf1\x86\x67\x49\x51\x9f\x5d\xcb"
+            "\x09\xcc\x68\x43\x25\x79\xde\x30\x5a\x77\xe6\x86\x4e\x86\x2a\x76\x00",
+            "\xbe\x5d\xa6\x49\x46\x9e\xfb\xad\x0f\xb9\x50\x36\x6a\x82\xa7\x3f\xef\xed\xa5\xf6\x52\xec\x7d\x37\x31\xfa\xc6\xc4"
+            "\xff\xa2\x1a\x70\x04\xd2\xab\x8a\x04\xe1\x36\x21\xbd\x36\x29\x54\x7d",
+            "\x62\x09\x26\x72\xf5\x32\x8a\x0d\xde\x09\x5e\x57\x43\x5e\xdf\x74\x57\xac\xe6\x0b\x26\xee\x44\xc9\x29\x11\x10\xec"
+            "\x13\x5c\xb0\xe1\x4b\x85\x59\x4e\x4f\xea\x11\x24\x7d\x93\x7d\xeb\x62"});
+}
+
+/* RFC 9180 Appendix A.5.1: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305 */
+static void test_rfc9180_a5(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, test_hpke_load_private_key_t load_private_key)
+{
+    test_vector(
+        kem, cipher, load_private_key,
+        "\xa4\xd1\xc5\x58\x36\xaa\x30\xf9\xb3\xfb\xb6\xac\x98\xd3\x38\xc8\x77\xc2\x86\x7d\xd3\xa7\x73\x96\xd1\x3f\x68\xd3"
+        "\xab\x15\x0d\x3b",
+        "\x04\xc0\x78\x36\xa0\x20\x6e\x04\xe3\x1d\x8a\xe9\x9b\xfd\x54\x93\x80\xb0\x72\xa1\xb1\xb8\x2e\x56\x3c\x93\x5c\x09"
+        "\x58\x27\x82\x4f\xc1\x55\x9e\xac\x6f\xb9\xe3\xc7\x0c\xd3\x19\x39\x68\x99\x4e\x7f\xe9\x78\x1a\xa1\x03\xf5\xb5\x0e"
+        "\x93\x4b\x5b\x2f\x38\x7e\x38\x12\x91",
+        (const char *const[]){
+            "\x64\x69\xc4\x1c\x5c\x81\xd3\xaa\x85\x43\x25\x31\xec\xf6\x46\x0e\xc9\x45\xbd\xe1\xeb\x42\x8c\xb2\xfe\xdf\x7a\x29"
+            "\xf5\xa6\x85\xb4\xcc\xb0\xd0\x57\xf0\x3e\xa2\x95\x2a\x27\xbb\x45\x8b",
+            "\xf1\x56\x41\x99\xf7\xe0\xe1\x10\xec\x9c\x1b\xcd\xde\x33\x21\x77\xfc\x35\xc1\xad\xf6\xe5\x7f\x8d\x1d\xf2\x40\x22"
+            "\x22\x7f\xfa\x87\x16\x86\x2d\xbd\xa2\xb1\xdc\x54\x6c\x9d\x11\x43\x74",
+            "\x39\xde\x89\x72\x8b\xcb\x77\x42\x69\xf8\x82\xaf\x8d\xc5\x36\x9e\x4f\x3d\x63\x22\xd9\x86\xe8\x72\xb3\xa8\xd0\x74"
+            "\xc7\xc1\x8e\x85\x49\xff\x3f\x85\xb6\xd6\x59\x2f\xf8\x7c\x3f\x31\x0c",
+            "\xbc\x10\x4a\x14\xfb\xed\xe0\xcc\x79\xee\xb8\x26\xea\x04\x76\xce\x87\xb9\xc9\x28\xc3\x6e\x5e\x34\xdc\x9b\x69\x05"
+            "\xd9\x14\x73\xec\x36\x9a\x08\xb1\xa2\x5d\x30\x5d\xd4\x5c\x6c\x5f\x80",
+            "\x8f\x28\x14\xa2\xc5\x48\xb3\xbe\x50\x25\x97\x13\xc6\x72\x40\x09\xe0\x92\xd3\x77\x89\xf6\x85\x65\x53\xd6\x1d\xf2"
+            "\x3e\xbc\x07\x92\x35\xf7\x10\xe6\xaf\x3c\x3c\xa6\xea\xba\x7c\x7c\x6c",
+            "\xb4\x5b\x69\xd4\x19\xa9\xbe\x72\x19\xd8\xc9\x43\x65\xb8\x9a\xd6\x95\x1c\xaf\x45\x76\xea\x47\x74\xea\x40\xe9\xb7"
+            "\x04\x7a\x09\xd6\x53\x7d\x1a\xa2\xf7\xc1\x2d\x6a\xe4\xb7\x29\xb4\xd0"});
+}
+
+/**
+ * Checks that a public key that RFC 9180 Section 7.1.4 requires to be rejected is rejected, both as enc and as pkR.
+ */
+static void test_invalid_key(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, const char *name, const void *bytes,
+                             size_t len)
+{
+    ptls_key_exchange_context_t *keyex;
+    ptls_iovec_t enc;
+    ptls_aead_context_t *aead = NULL;
+    int ret;
+
+    ok(kem->keyex->create(kem->keyex, &keyex) == 0);
+
+    /* recipient MUST validate pkE */
+    ret = ptls_hpke_setup_base_r(kem, cipher, keyex, &aead, ptls_iovec_init(bytes, len), ptls_iovec_init(NULL, 0));
+    if (ret == 0)
+        note("%s accepted as enc", name);
+    ok(ret != 0);
+    ok(aead == NULL);
+    /* sender MUST validate pkR */
+    ret = ptls_hpke_setup_base_s(kem, cipher, &enc, &aead, ptls_iovec_init(bytes, len), ptls_iovec_init(NULL, 0));
+    if (ret == 0)
+        note("%s accepted as pkR", name);
+    ok(ret != 0);
+    ok(enc.base == NULL);
+    ok(aead == NULL);
+
+    keyex->on_exchange(&keyex, 1, NULL, ptls_iovec_init(NULL, 0));
+}
+
+/**
+ * Inputs for which the shared secret is all-zero regardless of the private key (RFC 7748 Section 6.1): small-order
+ * points, along with their non-canonical encodings.
+ */
+static void test_invalid_keys_x25519(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher)
+{
+    test_invalid_key(
+        kem, cipher, "zero",
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00",
+        32);
+    test_invalid_key(
+        kem, cipher, "one",
+        "\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00",
+        32);
+    test_invalid_key(
+        kem, cipher, "order 8 (1)",
+        "\xe0\xeb\x7a\x7c\x3b\x41\xb8\xae\x16\x56\xe3\xfa\xf1\x9f\xc4\x6a\xda\x09\x8d\xeb\x9c\x32\xb1\xfd\x86\x62\x05\x16"
+        "\x5f\x49\xb8\x00",
+        32);
+    test_invalid_key(
+        kem, cipher, "order 8 (2)",
+        "\x5f\x9c\x95\xbc\xa3\x50\x8c\x24\xb1\xd0\xb1\x55\x9c\x83\xef\x5b\x04\x44\x5c\xc4\x58\x1c\x8e\x86\xd8\x22\x4e\xdd"
+        "\xd0\x9f\x11\x57",
+        32);
+    test_invalid_key(
+        kem, cipher, "p - 1",
+        "\xec\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+        "\xff\xff\xff\x7f",
+        32);
+    test_invalid_key(
+        kem, cipher, "p",
+        "\xed\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+        "\xff\xff\xff\x7f",
+        32);
+    test_invalid_key(
+        kem, cipher, "p + 1",
+        "\xee\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+        "\xff\xff\xff\x7f",
+        32);
+}
+
+/**
+ * A point not on the curve, encodings of the point at infinity, an x coordinate congruent to that of a point on the
+ * curve but not reduced modulo p, and a truncated point.
+ */
+static void test_invalid_keys_p256(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher)
+{
+    test_invalid_key(
+        kem, cipher, "off curve",
+        "\x04\x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39"
+        "\x45\xd8\x98\xc2\x96\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e"
+        "\xce\xcb\xb6\x40\x68\x37\xbf\x51\xf6",
+        65);
+    test_invalid_key(
+        kem, cipher, "infinity (zeros)",
+        "\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        65);
+    test_invalid_key(kem, cipher, "infinity (single 0x00)", "\x00", 1);
+    test_invalid_key(
+        kem, cipher, "x not reduced",
+        "\x04\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff"
+        "\xff\xff\xff\xff\xff\x66\x48\x5c\x78\x0e\x2f\x83\xd7\x24\x33\xbd\x5d\x84\xa0\x6b\xb6\x54\x1c\x2a\xf3\x1d\xae\x87"
+        "\x17\x28\xbf\x85\x6a\x17\x4f\x93\xf4",
+        65);
+    test_invalid_key(
+        kem, cipher, "truncated",
+        "\x04\x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39"
+        "\x45\xd8\x98\xc2\x96\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e"
+        "\xce\xcb\xb6\x40\x68\x37\xbf\x51",
+        64);
+}
+
+/**
+ * A point not on the curve, encodings of the point at infinity, an x coordinate congruent to that of a point on the
+ * curve but not reduced modulo p, and a truncated point.
+ */
+static void test_invalid_keys_p384(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher)
+{
+    test_invalid_key(
+        kem, cipher, "off curve",
+        "\x04\xaa\x87\xca\x22\xbe\x8b\x05\x37\x8e\xb1\xc7\x1e\xf3\x20\xad\x74\x6e\x1d\x3b\x62\x8b\xa7\x9b\x98\x59\xf7\x41"
+        "\xe0\x82\x54\x2a\x38\x55\x02\xf2\x5d\xbf\x55\x29\x6c\x3a\x54\x5e\x38\x72\x76\x0a\xb7\x36\x17\xde\x4a\x96\x26\x2c"
+        "\x6f\x5d\x9e\x98\xbf\x92\x92\xdc\x29\xf8\xf4\x1d\xbd\x28\x9a\x14\x7c\xe9\xda\x31\x13\xb5\xf0\xb8\xc0\x0a\x60\xb1"
+        "\xce\x1d\x7e\x81\x9d\x7a\x43\x1d\x7c\x90\xea\x0e\x60",
+        97);
+    test_invalid_key(
+        kem, cipher, "infinity (zeros)",
+        "\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        97);
+    test_invalid_key(kem, cipher, "infinity (single 0x00)", "\x00", 1);
+    test_invalid_key(
+        kem, cipher, "x not reduced",
+        "\x04\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+        "\xff\xff\xff\xff\xfe\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xc3\x06\x61\x0f\xb0\xae\x5a"
+        "\x15\x9c\xf4\x5c\x06\x06\x9f\x22\xa6\xc5\xeb\x36\x41\xc6\x02\xd4\x2d\xea\x2c\x4b\x4f\x75\x55\x07\x93\x40\x6d\x80"
+        "\xd2\xb9\x1a\xd5\x4f\x90\x48\xbd\x48\x7a\xf1\xad\xe1",
+        97);
+    test_invalid_key(
+        kem, cipher, "truncated",
+        "\x04\xaa\x87\xca\x22\xbe\x8b\x05\x37\x8e\xb1\xc7\x1e\xf3\x20\xad\x74\x6e\x1d\x3b\x62\x8b\xa7\x9b\x98\x59\xf7\x41"
+        "\xe0\x82\x54\x2a\x38\x55\x02\xf2\x5d\xbf\x55\x29\x6c\x3a\x54\x5e\x38\x72\x76\x0a\xb7\x36\x17\xde\x4a\x96\x26\x2c"
+        "\x6f\x5d\x9e\x98\xbf\x92\x92\xdc\x29\xf8\xf4\x1d\xbd\x28\x9a\x14\x7c\xe9\xda\x31\x13\xb5\xf0\xb8\xc0\x0a\x60\xb1"
+        "\xce\x1d\x7e\x81\x9d\x7a\x43\x1d\x7c\x90\xea\x0e",
+        96);
+}
+
+static void test_one_round_trip(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher)
+{
+    static const uint8_t info[] = "info", aad[] = "aad", msg[] = "hello world";
+    ptls_key_exchange_context_t *keyex;
+    ptls_iovec_t enc;
+    ptls_aead_context_t *sealer, *opener;
+    uint8_t ct[sizeof(msg) + 16 /* max tag size */], pt[sizeof(ct)];
+    size_t ctlen;
+
+    ok(kem->keyex->create(kem->keyex, &keyex) == 0);
+    ok(ptls_hpke_setup_base_s(kem, cipher, &enc, &sealer, keyex->pubkey, ptls_iovec_init(info, sizeof(info))) == 0);
+    ctlen = ptls_aead_encrypt(sealer, ct, msg, sizeof(msg), 1, aad, sizeof(aad));
+    ok(ctlen == sizeof(msg) + cipher->aead->tag_size);
+
+    /* open */
+    ok(ptls_hpke_setup_base_r(kem, cipher, keyex, &opener, enc, ptls_iovec_init(info, sizeof(info))) == 0);
+    ok(ptls_aead_decrypt(opener, pt, ct, ctlen, 1, aad, sizeof(aad)) == sizeof(msg));
+    ok(memcmp(pt, msg, sizeof(msg)) == 0);
+    ct[ctlen - 1] ^= 1;
+    ok(ptls_aead_decrypt(opener, pt, ct, ctlen, 1, aad, sizeof(aad)) == SIZE_MAX);
+    ct[ctlen - 1] ^= 1;
+    ptls_aead_free(opener);
+
+    /* different info leads to a different key */
+    ok(ptls_hpke_setup_base_r(kem, cipher, keyex, &opener, enc, ptls_iovec_init(info, sizeof(info) - 1)) == 0);
+    ok(ptls_aead_decrypt(opener, pt, ct, ctlen, 1, aad, sizeof(aad)) == SIZE_MAX);
+    ptls_aead_free(opener);
+
+    ptls_aead_free(sealer);
+    free(enc.base);
+    keyex->on_exchange(&keyex, 1, NULL, ptls_iovec_init(NULL, 0));
+}
+
+static void test_round_trip(ptls_hpke_kem_t **kems, ptls_hpke_cipher_suite_t **ciphers)
+{
+    for (ptls_hpke_kem_t **kem = kems; *kem != NULL; ++kem) {
+        for (ptls_hpke_cipher_suite_t **cipher = ciphers; *cipher != NULL; ++cipher) {
             char namebuf[64];
             snprintf(namebuf, sizeof(namebuf), "%s-%s/%s-%s", (*kem)->keyex->name, (*kem)->hash->name, (*cipher)->hash->name,
                      (*cipher)->aead->name);
-            test_kem = *kem;
-            test_cipher = *cipher;
-            subtest(namebuf, test_one_hpke);
+            subtest(namebuf, test_one_round_trip, *kem, *cipher);
         }
     }
+}
+
+static ptls_hpke_kem_t *find_kem(ptls_hpke_kem_t **kems, uint16_t id)
+{
+    for (; *kems != NULL; ++kems)
+        if ((*kems)->id == id)
+            return *kems;
+    return NULL;
+}
+
+static ptls_hpke_cipher_suite_t *find_cipher(ptls_hpke_cipher_suite_t **ciphers, uint16_t kdf, uint16_t aead)
+{
+    for (; *ciphers != NULL; ++ciphers)
+        if ((*ciphers)->id.kdf == kdf && (*ciphers)->id.aead == aead)
+            return *ciphers;
+    return NULL;
+}
+
+void test_hpke(ptls_hpke_kem_t **kems, ptls_hpke_cipher_suite_t **ciphers, test_hpke_load_private_key_t load_private_key)
+{
+    ptls_hpke_kem_t *x25519 = find_kem(kems, PTLS_HPKE_KEM_X25519_SHA256), *p256 = find_kem(kems, PTLS_HPKE_KEM_P256_SHA256),
+                    *p384 = find_kem(kems, PTLS_HPKE_KEM_P384_SHA384);
+    ptls_hpke_cipher_suite_t *aes128gcmsha256 = find_cipher(ciphers, PTLS_HPKE_HKDF_SHA256, PTLS_HPKE_AEAD_AES_128_GCM),
+                             *aes128gcmsha512 = find_cipher(ciphers, PTLS_HPKE_HKDF_SHA512, PTLS_HPKE_AEAD_AES_128_GCM),
+                             *chacha20poly1305sha256 = find_cipher(ciphers, PTLS_HPKE_HKDF_SHA256, PTLS_HPKE_AEAD_CHACHA20POLY1305);
+
+    if (x25519 != NULL && aes128gcmsha256 != NULL)
+        subtest("rfc9180-a1", test_rfc9180_a1, x25519, aes128gcmsha256, load_private_key);
+    if (x25519 != NULL && chacha20poly1305sha256 != NULL)
+        subtest("rfc9180-a2", test_rfc9180_a2, x25519, chacha20poly1305sha256, load_private_key);
+    if (p256 != NULL && aes128gcmsha256 != NULL)
+        subtest("rfc9180-a3", test_rfc9180_a3, p256, aes128gcmsha256, load_private_key);
+    if (p256 != NULL && aes128gcmsha512 != NULL)
+        subtest("rfc9180-a4", test_rfc9180_a4, p256, aes128gcmsha512, load_private_key);
+    if (p256 != NULL && chacha20poly1305sha256 != NULL)
+        subtest("rfc9180-a5", test_rfc9180_a5, p256, chacha20poly1305sha256, load_private_key);
+    if (x25519 != NULL && aes128gcmsha256 != NULL)
+        subtest("invalid-keys-x25519", test_invalid_keys_x25519, x25519, aes128gcmsha256);
+    if (p256 != NULL && aes128gcmsha256 != NULL)
+        subtest("invalid-keys-p256", test_invalid_keys_p256, p256, aes128gcmsha256);
+    if (p384 != NULL && aes128gcmsha256 != NULL)
+        subtest("invalid-keys-p384", test_invalid_keys_p384, p384, aes128gcmsha256);
+    subtest("round-trip", test_round_trip, kems, ciphers);
 }

@@ -430,9 +430,38 @@ DEFINE_FFX_AES128_ALGORITHMS(openssl);
 DEFINE_FFX_CHACHA20_ALGORITHMS(openssl);
 #endif
 
+static int load_hpke_private_key(ptls_key_exchange_context_t **ctx, ptls_hpke_kem_t *kem, ptls_iovec_t sk)
+{
+    /* The raw private key is turned into a PKCS #8 PrivateKeyInfo that d2i_AutoPrivateKey can load, by prepending the DER
+     * encoding of what precedes the key: the version, the algorithm identifier (OIDs of X25519 or of EC with P-256), and the
+     * headers of the key itself. This lets both curves be loaded the same way; for X25519, EVP_PKEY_new_raw_private_key cannot be
+     * used instead, as it is unavailable in OpenSSL 1.1.0. */
+    static const uint8_t x25519_prefix[] = {0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+                                            0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20},
+                         p256_prefix[] = {0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48,
+                                          0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+                                          0x01, 0x07, 0x04, 0x27, 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20};
+    ptls_iovec_t prefix = kem->id == PTLS_HPKE_KEM_X25519_SHA256 ? ptls_iovec_init(x25519_prefix, sizeof(x25519_prefix))
+                                                                 : ptls_iovec_init(p256_prefix, sizeof(p256_prefix));
+    uint8_t der[sizeof(p256_prefix) + 32];
+    const uint8_t *src = der;
+    EVP_PKEY *pkey;
+    int ret;
+
+    assert(kem->id == PTLS_HPKE_KEM_X25519_SHA256 || kem->id == PTLS_HPKE_KEM_P256_SHA256);
+    assert(sk.len == 32);
+    memcpy(der, prefix.base, prefix.len);
+    memcpy(der + prefix.len, sk.base, sk.len);
+    if ((pkey = d2i_AutoPrivateKey(NULL, &src, (long)(prefix.len + sk.len))) == NULL)
+        return PTLS_ERROR_LIBRARY;
+    ret = ptls_openssl_create_key_exchange(ctx, pkey);
+    EVP_PKEY_free(pkey);
+    return ret;
+}
+
 static void test_all_hpke(void)
 {
-    test_hpke(ptls_openssl_hpke_kems, ptls_openssl_hpke_cipher_suites);
+    test_hpke(ptls_openssl_hpke_kems, ptls_openssl_hpke_cipher_suites, load_hpke_private_key);
 }
 
 static ptls_aead_context_t *create_ech_opener(ptls_ech_create_opener_t *self, ptls_hpke_kem_t **kem,
