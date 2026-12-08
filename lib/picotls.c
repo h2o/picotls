@@ -908,11 +908,23 @@ static int commit_record_message(ptls_message_emitter_t *_self)
     if (self->super.enc->aead != NULL) {
         ret = buffer_encrypt_record(self->super.buf, self->rec_start, self->super.enc);
     } else {
-        /* TODO allow CH,SH,HRR above 16KB */
-        size_t sz = self->super.buf->off - self->rec_start - 5;
-        assert(sz <= PTLS_MAX_PLAINTEXT_RECORD_SIZE);
-        self->super.buf->base[self->rec_start + 3] = (uint8_t)(sz >> 8);
-        self->super.buf->base[self->rec_start + 4] = (uint8_t)(sz);
+        /* The message (e.g., CH carrying a large cookie supplied by HRR) might not fit into one record. If that is the case, split
+         * it into multiple records by inserting record headers modelled after the one emitted by `begin_record_message`. */
+        ptls_buffer_t *buf = self->super.buf;
+        size_t rec_start = self->rec_start;
+        while (buf->off - (rec_start + 5) > PTLS_MAX_PLAINTEXT_RECORD_SIZE) {
+            buf->base[rec_start + 3] = (uint8_t)(PTLS_MAX_PLAINTEXT_RECORD_SIZE >> 8);
+            buf->base[rec_start + 4] = (uint8_t)PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+            rec_start += 5 + PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+            if ((ret = ptls_buffer_reserve(buf, 5)) != 0)
+                return ret;
+            memmove(buf->base + rec_start + 5, buf->base + rec_start, buf->off - rec_start);
+            memcpy(buf->base + rec_start, buf->base + self->rec_start, 3);
+            buf->off += 5;
+        }
+        size_t sz = buf->off - (rec_start + 5);
+        buf->base[rec_start + 3] = (uint8_t)(sz >> 8);
+        buf->base[rec_start + 4] = (uint8_t)sz;
         ret = 0;
     }
 
