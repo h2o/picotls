@@ -760,6 +760,35 @@ static int test_fragmented_message_record(ptls_t *tls, struct st_ptls_message_em
     return 0;
 }
 
+static size_t test_empty_certificate_verify_calls;
+
+static int test_empty_certificate_verify(ptls_verify_certificate_t *self, ptls_t *tls, const char *server_name,
+                                         int (**verify_sign)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t), void **verify_data,
+                                         ptls_iovec_t *certs, size_t num_certs)
+{
+    ++test_empty_certificate_verify_calls;
+    return 0;
+}
+
+static void test_empty_certificate(void)
+{
+    static const uint8_t empty_certificate[] = {0, 0, 0, 0}; /* empty certificate_request_context and certificate_list */
+    ptls_verify_certificate_t vc = {test_empty_certificate_verify};
+    ptls_context_t tlsctx = {.verify_certificate = &vc};
+    ptls_t tls = {&tlsctx};
+
+    /* client rejects an empty server Certificate without consulting the verifier */
+    test_empty_certificate_verify_calls = 0;
+    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate)) ==
+       PTLS_ALERT_DECODE_ERROR);
+    ok(test_empty_certificate_verify_calls == 0);
+
+    /* without a verifier, the result is the same */
+    tlsctx.verify_certificate = NULL;
+    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate)) ==
+       PTLS_ALERT_DECODE_ERROR);
+}
+
 static void test_record_overflow(void)
 {
     struct st_ptls_record_t rec;
@@ -3708,6 +3737,7 @@ void test_picotls(void)
     subtest("tls-block8", test_tlsblock8);
     subtest("tls-block16", test_tlsblock16);
     subtest("ech", test_ech);
+    subtest("empty-certificate", test_empty_certificate);
     subtest("record-overflow", test_record_overflow);
     subtest("fragmented-message", test_fragmented_message);
     subtest("hrr-cipher-suite-mismatch", test_hrr_cipher_suite_mismatch);

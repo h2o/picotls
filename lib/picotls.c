@@ -3454,6 +3454,13 @@ static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *en
         }
     });
 
+    /* servers are forbidden to send an empty Certificate message; clients might refuse the server's request and send one (RFC 9846
+     * Section 4.5.1.3) */
+    if (!ptls_is_server(tls) && num_certs == 0) {
+        ret = PTLS_ALERT_DECODE_ERROR;
+        goto Exit;
+    }
+
     if (tls->ctx->verify_certificate != NULL) {
         const char *server_name = NULL;
         if (!ptls_is_server(tls)) {
@@ -3480,8 +3487,7 @@ static int client_do_handle_certificate(ptls_t *tls, const uint8_t *src, const u
 
     if ((ret = handle_certificate(tls, src, end, &got_certs)) != 0)
         return ret;
-    if (!got_certs)
-        return PTLS_ALERT_ILLEGAL_PARAMETER;
+    assert(got_certs);
 
     return 0;
 }
