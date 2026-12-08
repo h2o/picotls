@@ -908,11 +908,23 @@ static int commit_record_message(ptls_message_emitter_t *_self)
     if (self->super.enc->aead != NULL) {
         ret = buffer_encrypt_record(self->super.buf, self->rec_start, self->super.enc);
     } else {
-        /* TODO allow CH,SH,HRR above 16KB */
-        size_t sz = self->super.buf->off - self->rec_start - 5;
-        assert(sz <= PTLS_MAX_PLAINTEXT_RECORD_SIZE);
-        self->super.buf->base[self->rec_start + 3] = (uint8_t)(sz >> 8);
-        self->super.buf->base[self->rec_start + 4] = (uint8_t)(sz);
+        /* The message (e.g., CH carrying a large cookie supplied by HRR) might not fit into one record. If that is the case, split
+         * it into multiple records by inserting record headers modelled after the one emitted by `begin_record_message`. */
+        ptls_buffer_t *buf = self->super.buf;
+        size_t rec_start = self->rec_start;
+        while (buf->off - (rec_start + 5) > PTLS_MAX_PLAINTEXT_RECORD_SIZE) {
+            buf->base[rec_start + 3] = (uint8_t)(PTLS_MAX_PLAINTEXT_RECORD_SIZE >> 8);
+            buf->base[rec_start + 4] = (uint8_t)PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+            rec_start += 5 + PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+            if ((ret = ptls_buffer_reserve(buf, 5)) != 0)
+                return ret;
+            memmove(buf->base + rec_start + 5, buf->base + rec_start, buf->off - rec_start);
+            memcpy(buf->base + rec_start, buf->base + self->rec_start, 3);
+            buf->off += 5;
+        }
+        size_t sz = buf->off - (rec_start + 5);
+        buf->base[rec_start + 3] = (uint8_t)(sz >> 8);
+        buf->base[rec_start + 4] = (uint8_t)sz;
         ret = 0;
     }
 
@@ -1023,7 +1035,9 @@ static void log_secret(ptls_t *tls, const char *type, ptls_iovec_t secret)
 }
 
 /**
- * This function preserves the flags and  modes (e.g., `offered`, `accepted`, `cipher`), they can be used afterwards.
+ * This function preserves the flags and  modes (e.g., `offered`, `accepted`, `cipher`), they can be used afterwards. The client
+ * also retains `public_name`, as the server certificate has to be validated against that name when ECH is rejected; it is freed
+ * by `ptls_free`.
  */
 static void clear_ech(struct st_ptls_ech_t *ech, int is_server)
 {
@@ -1035,10 +1049,6 @@ static void clear_ech(struct st_ptls_ech_t *ech, int is_server)
     if (!is_server) {
         free(ech->client.enc.base);
         ech->client.enc = ptls_iovec_init(NULL, 0);
-        if (ech->client.public_name != NULL) {
-            free(ech->client.public_name);
-            ech->client.public_name = NULL;
-        }
         free(ech->client.first_ech.base);
         ech->client.first_ech = ptls_iovec_init(NULL, 0);
         free(ech->client.retry_configs.base);
@@ -1530,12 +1540,13 @@ static int derive_exporter_secret(ptls_t *tls, int is_early)
 
 static void free_exporter_master_secret(ptls_t *tls, int is_early)
 {
-    uint8_t *slot = is_early ? tls->exporter_master_secret.early : tls->exporter_master_secret.one_rtt;
-    if (slot == NULL)
+    uint8_t **slot = is_early ? &tls->exporter_master_secret.early : &tls->exporter_master_secret.one_rtt;
+    if (*slot == NULL)
         return;
     assert(tls->key_schedule != NULL);
-    ptls_clear_memory(slot, tls->key_schedule->hashes[0].algo->digest_size);
-    free(slot);
+    ptls_clear_memory(*slot, tls->key_schedule->hashes[0].algo->digest_size);
+    free(*slot);
+    *slot = NULL;
 }
 
 static int derive_resumption_secret(ptls_key_schedule_t *sched, uint8_t *secret, ptls_iovec_t nonce)
@@ -2991,6 +3002,10 @@ static int client_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
         goto Exit;
     }
 
+    /* discard the early exporter secret unless the PSK is used */
+    if (sh.is_retry_request || !tls->is_psk_handshake)
+        free_exporter_master_secret(tls, 1);
+
     if (sh.is_retry_request) {
         if ((ret = key_schedule_select_cipher(tls->key_schedule, tls->cipher_suite, 0, &tls->ctx->pre_shared_key.secret)) != 0)
             goto Exit;
@@ -3454,6 +3469,13 @@ static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *en
         }
     });
 
+    /* servers are forbidden to send an empty Certificate message; clients might refuse the server's request and send one (RFC 9846
+     * Section 4.5.1.3) */
+    if (!ptls_is_server(tls) && num_certs == 0) {
+        ret = PTLS_ALERT_DECODE_ERROR;
+        goto Exit;
+    }
+
     if (tls->ctx->verify_certificate != NULL) {
         const char *server_name = NULL;
         if (!ptls_is_server(tls)) {
@@ -3480,8 +3502,7 @@ static int client_do_handle_certificate(ptls_t *tls, const uint8_t *src, const u
 
     if ((ret = handle_certificate(tls, src, end, &got_certs)) != 0)
         return ret;
-    if (!got_certs)
-        return PTLS_ALERT_ILLEGAL_PARAMETER;
+    assert(got_certs);
 
     return 0;
 }
@@ -5772,6 +5793,7 @@ void ptls_free(ptls_t *tls)
             tls->client.key_share_ctx->on_exchange(&tls->client.key_share_ctx, 1, NULL, ptls_iovec_init(NULL, 0));
         if (tls->client.certificate_request.context.base != NULL)
             free(tls->client.certificate_request.context.base);
+        free(tls->ech.client.public_name);
     }
     if (tls->certificate_verify.cb != NULL)
         tls->certificate_verify.cb(tls->certificate_verify.verify_ctx, 0, ptls_iovec_init(NULL, 0), ptls_iovec_init(NULL, 0));
