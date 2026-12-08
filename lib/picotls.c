@@ -4505,19 +4505,18 @@ static int calc_cookie_signature(ptls_t *tls, ptls_handshake_properties_t *prope
     if ((hctx = ptls_hmac_create(algo, properties->server.cookie.key, algo->digest_size)) == NULL)
         return PTLS_ERROR_NO_MEMORY;
 
-#define UPDATE_BLOCK(p, _len)                                                                                                      \
-    do {                                                                                                                           \
-        size_t len = (_len);                                                                                                       \
-        assert(len < UINT8_MAX);                                                                                                   \
-        uint8_t len8 = (uint8_t)len;                                                                                               \
-        hctx->update(hctx, &len8, 1);                                                                                              \
-        hctx->update(hctx, (p), len);                                                                                              \
-    } while (0)
 #define UPDATE16(_v)                                                                                                               \
     do {                                                                                                                           \
         uint16_t v = (_v);                                                                                                         \
         uint8_t b[2] = {v >> 8, v & 0xff};                                                                                         \
         hctx->update(hctx, b, 2);                                                                                                  \
+    } while (0)
+#define UPDATE_BLOCK(p, _len)                                                                                                      \
+    do {                                                                                                                           \
+        size_t len = (_len);                                                                                                       \
+        assert(len <= UINT16_MAX);                                                                                                 \
+        UPDATE16(len);                                                                                                             \
+        hctx->update(hctx, (p), len);                                                                                              \
     } while (0)
 
     UPDATE_BLOCK(tls->client_random, sizeof(tls->client_random));
