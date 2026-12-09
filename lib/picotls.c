@@ -150,6 +150,10 @@ struct st_ptls_traffic_protection_t {
 
 struct st_ptls_record_message_emitter_t {
     ptls_message_emitter_t super;
+    /**
+     * offset of the message being written (i.e., `begin_message` has been called but `commit_message` has not completed yet), or
+     * SIZE_MAX
+     */
     size_t rec_start;
 };
 
@@ -928,6 +932,8 @@ static int commit_record_message(ptls_message_emitter_t *_self)
         ret = 0;
     }
 
+    if (ret == 0)
+        self->rec_start = SIZE_MAX;
     return ret;
 }
 
@@ -6450,7 +6456,7 @@ Exit:
 static void init_record_message_emitter(ptls_t *tls, struct st_ptls_record_message_emitter_t *emitter, ptls_buffer_t *sendbuf)
 {
     *emitter = (struct st_ptls_record_message_emitter_t){
-        {sendbuf, &tls->traffic_protection.enc, 5, begin_record_message, commit_record_message}};
+        {sendbuf, &tls->traffic_protection.enc, 5, begin_record_message, commit_record_message}, SIZE_MAX};
 }
 
 int ptls_handshake(ptls_t *tls, ptls_buffer_t *_sendbuf, const void *input, size_t *inlen, ptls_handshake_properties_t *properties)
@@ -6501,11 +6507,12 @@ Exit:
     case PTLS_ERROR_ASYNC_OPERATION:
         break;
     default:
-        /* Flush handshake messages that have been written partially. ECH_REQUIRED sticks out because it is a message sent
-         * post-handshake compared to other alerts that are generating *during* the handshake. */
-        if (ret != PTLS_ALERT_ECH_REQUIRED) {
-            ptls_clear_memory(emitter.super.buf->base + sendbuf_orig_off, emitter.super.buf->off - sendbuf_orig_off);
-            emitter.super.buf->off = sendbuf_orig_off;
+        /* Discard the handshake message being written, if any. The messages that have been written completely are sent before the
+         * alert, as the peer needs them to derive the keys protecting the alert, which is encrypted as specified by the current
+         * connection state (RFC 9846 Section 6). */
+        if (emitter.rec_start != SIZE_MAX) {
+            ptls_clear_memory(emitter.super.buf->base + emitter.rec_start, emitter.super.buf->off - emitter.rec_start);
+            emitter.super.buf->off = emitter.rec_start;
         }
         /* send alert immediately */
         if (PTLS_ERROR_GET_CLASS(ret) != PTLS_ERROR_CLASS_PEER_ALERT)
