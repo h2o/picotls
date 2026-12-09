@@ -908,11 +908,23 @@ static int commit_record_message(ptls_message_emitter_t *_self)
     if (self->super.enc->aead != NULL) {
         ret = buffer_encrypt_record(self->super.buf, self->rec_start, self->super.enc);
     } else {
-        /* TODO allow CH,SH,HRR above 16KB */
-        size_t sz = self->super.buf->off - self->rec_start - 5;
-        assert(sz <= PTLS_MAX_PLAINTEXT_RECORD_SIZE);
-        self->super.buf->base[self->rec_start + 3] = (uint8_t)(sz >> 8);
-        self->super.buf->base[self->rec_start + 4] = (uint8_t)(sz);
+        /* The message (e.g., CH carrying a large cookie supplied by HRR) might not fit into one record. If that is the case, split
+         * it into multiple records by inserting record headers modelled after the one emitted by `begin_record_message`. */
+        ptls_buffer_t *buf = self->super.buf;
+        size_t rec_start = self->rec_start;
+        while (buf->off - (rec_start + 5) > PTLS_MAX_PLAINTEXT_RECORD_SIZE) {
+            buf->base[rec_start + 3] = (uint8_t)(PTLS_MAX_PLAINTEXT_RECORD_SIZE >> 8);
+            buf->base[rec_start + 4] = (uint8_t)PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+            rec_start += 5 + PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+            if ((ret = ptls_buffer_reserve(buf, 5)) != 0)
+                return ret;
+            memmove(buf->base + rec_start + 5, buf->base + rec_start, buf->off - rec_start);
+            memcpy(buf->base + rec_start, buf->base + self->rec_start, 3);
+            buf->off += 5;
+        }
+        size_t sz = buf->off - (rec_start + 5);
+        buf->base[rec_start + 3] = (uint8_t)(sz >> 8);
+        buf->base[rec_start + 4] = (uint8_t)sz;
         ret = 0;
     }
 
@@ -1023,7 +1035,9 @@ static void log_secret(ptls_t *tls, const char *type, ptls_iovec_t secret)
 }
 
 /**
- * This function preserves the flags and  modes (e.g., `offered`, `accepted`, `cipher`), they can be used afterwards.
+ * This function preserves the flags and  modes (e.g., `offered`, `accepted`, `cipher`), they can be used afterwards. The client
+ * also retains `public_name`, as the server certificate has to be validated against that name when ECH is rejected; it is freed
+ * by `ptls_free`.
  */
 static void clear_ech(struct st_ptls_ech_t *ech, int is_server)
 {
@@ -1035,10 +1049,6 @@ static void clear_ech(struct st_ptls_ech_t *ech, int is_server)
     if (!is_server) {
         free(ech->client.enc.base);
         ech->client.enc = ptls_iovec_init(NULL, 0);
-        if (ech->client.public_name != NULL) {
-            free(ech->client.public_name);
-            ech->client.public_name = NULL;
-        }
         free(ech->client.first_ech.base);
         ech->client.first_ech = ptls_iovec_init(NULL, 0);
         free(ech->client.retry_configs.base);
@@ -1530,20 +1540,23 @@ static int derive_exporter_secret(ptls_t *tls, int is_early)
 
 static void free_exporter_master_secret(ptls_t *tls, int is_early)
 {
-    uint8_t *slot = is_early ? tls->exporter_master_secret.early : tls->exporter_master_secret.one_rtt;
-    if (slot == NULL)
+    uint8_t **slot = is_early ? &tls->exporter_master_secret.early : &tls->exporter_master_secret.one_rtt;
+    if (*slot == NULL)
         return;
     assert(tls->key_schedule != NULL);
-    ptls_clear_memory(slot, tls->key_schedule->hashes[0].algo->digest_size);
-    free(slot);
+    ptls_clear_memory(*slot, tls->key_schedule->hashes[0].algo->digest_size);
+    free(*slot);
+    *slot = NULL;
 }
 
-static int derive_resumption_secret(ptls_key_schedule_t *sched, uint8_t *secret, ptls_iovec_t nonce)
+static int derive_resumption_secret(ptls_t *tls, uint8_t *secret, ptls_iovec_t nonce)
 {
+    ptls_key_schedule_t *sched = tls->key_schedule;
     int ret;
 
     if ((ret = derive_secret(sched, secret, "res master")) != 0)
         goto Exit;
+    log_secret(tls, "RESUMPTION_MASTER_SECRET", ptls_iovec_init(secret, sched->hashes[0].algo->digest_size));
     if ((ret = ptls_hkdf_expand_label(sched->hashes[0].algo, secret, sched->hashes[0].algo->digest_size,
                                       ptls_iovec_init(secret, sched->hashes[0].algo->digest_size), "resumption", nonce, NULL)) != 0)
         goto Exit;
@@ -1759,10 +1772,11 @@ static void log_client_random(ptls_t *tls)
 #define SESSION_IDENTIFIER_MAGIC "ptls0001" /* the number should be changed upon incompatible format change */
 #define SESSION_IDENTIFIER_MAGIC_SIZE (sizeof(SESSION_IDENTIFIER_MAGIC) - 1)
 
-static int encode_session_identifier(ptls_context_t *ctx, ptls_buffer_t *buf, uint32_t ticket_age_add, ptls_iovec_t ticket_nonce,
-                                     ptls_key_schedule_t *sched, const char *server_name, uint16_t key_exchange_id, uint16_t csid,
+static int encode_session_identifier(ptls_t *tls, ptls_buffer_t *buf, uint32_t ticket_age_add, ptls_iovec_t ticket_nonce,
+                                     const char *server_name, uint16_t key_exchange_id, uint16_t csid,
                                      const char *negotiated_protocol)
 {
+    ptls_context_t *ctx = tls->ctx;
     int ret = 0;
 
     ptls_buffer_push_block(buf, 2, {
@@ -1772,11 +1786,11 @@ static int encode_session_identifier(ptls_context_t *ctx, ptls_buffer_t *buf, ui
         ptls_buffer_push64(buf, ctx->get_time->cb(ctx->get_time));
         /* resumption master secret */
         ptls_buffer_push_block(buf, 2, {
-            if ((ret = ptls_buffer_reserve(buf, sched->hashes[0].algo->digest_size)) != 0)
+            if ((ret = ptls_buffer_reserve(buf, tls->key_schedule->hashes[0].algo->digest_size)) != 0)
                 goto Exit;
-            if ((ret = derive_resumption_secret(sched, buf->base + buf->off, ticket_nonce)) != 0)
+            if ((ret = derive_resumption_secret(tls, buf->base + buf->off, ticket_nonce)) != 0)
                 goto Exit;
-            buf->off += sched->hashes[0].algo->digest_size;
+            buf->off += tls->key_schedule->hashes[0].algo->digest_size;
         });
         /* key-exchange */
         ptls_buffer_push16(buf, key_exchange_id);
@@ -1959,9 +1973,9 @@ static int send_session_ticket(ptls_t *tls, ptls_message_emitter_t *emitter, uin
 
     /* build the raw nsk */
     if (tls->key_share != NULL &&
-        (ret = encode_session_identifier(tls->ctx, &session_id, ticket_age_add,
-                                         ptls_iovec_init(&ticket_nonce, sizeof(ticket_nonce)), tls->key_schedule, tls->server_name,
-                                         tls->key_share->id, tls->cipher_suite->id, tls->negotiated_protocol)) != 0)
+        (ret = encode_session_identifier(tls, &session_id, ticket_age_add, ptls_iovec_init(&ticket_nonce, sizeof(ticket_nonce)),
+                                         tls->server_name, tls->key_share->id, tls->cipher_suite->id,
+                                         tls->negotiated_protocol)) != 0)
         goto Exit;
 
     /* encrypt and send */
@@ -2029,6 +2043,31 @@ static int push_additional_extensions(ptls_handshake_properties_t *properties, p
     ret = 0;
 Exit:
     return ret;
+}
+
+/**
+ * Returns if the client sends the ticket_request extension (RFC 9149).
+ */
+static int client_sends_ticket_request(ptls_context_t *ctx)
+{
+    return ctx->save_ticket != NULL &&
+           (ctx->ticket_requests.client.new_session_count != 0 || ctx->ticket_requests.client.resumption_count != 0);
+}
+
+/**
+ * Returns if the extension of given type has been sent by the client through `ptls_handshake_properties_t::additional_extensions`.
+ * When the properties are not supplied, the extension is considered to have been sent.
+ */
+static int client_sent_additional_extension(ptls_handshake_properties_t *properties, uint16_t type)
+{
+    if (properties == NULL)
+        return 1;
+    if (properties->additional_extensions != NULL) {
+        for (ptls_raw_extension_t *ext = properties->additional_extensions; ext->type != UINT16_MAX; ++ext)
+            if (ext->type == type)
+                return 1;
+    }
+    return 0;
 }
 
 static const uint16_t *get_signature_algorithms(ptls_verify_certificate_t *vc)
@@ -2224,6 +2263,15 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
 
     assert(mode == ENCODE_CH_MODE_INNER || ech != NULL);
 
+    /* PSK identities are replaced by GREASE values (RFC 9849 Section 6.1.2) in ClientHelloOuter, as well as in the second
+     * ClientHello built in mode ENCODE_CH_MODE_INNER, which is sent after ECH is rejected by HelloRetryRequest. */
+    int grease_psk = 0;
+    if (mode == ENCODE_CH_MODE_OUTER) {
+        grease_psk = ech->state != PTLS_ECH_STATE_GREASE;
+    } else if (mode == ENCODE_CH_MODE_INNER && is_second_flight) {
+        grease_psk = ech != NULL && ech->state == PTLS_ECH_STATE_OFFERED && ech->aead == NULL;
+    }
+
     ptls_buffer_push_message_body(sendbuf, NULL, PTLS_HANDSHAKE_TYPE_CLIENT_HELLO, {
         /* legacy_version */
         ptls_buffer_push16(sendbuf, 0x0303);
@@ -2347,8 +2395,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                     ptls_buffer_push_block(sendbuf, 1, { ptls_buffer_push(sendbuf, PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY); });
                 });
             }
-            if (ctx->save_ticket != NULL &&
-                (ctx->ticket_requests.client.new_session_count != 0 || ctx->ticket_requests.client.resumption_count != 0)) {
+            if (client_sends_ticket_request(ctx)) {
                 buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_TICKET_REQUEST, {
                     ptls_buffer_push(sendbuf, ctx->ticket_requests.client.new_session_count,
                                      ctx->ticket_requests.client.resumption_count);
@@ -2372,7 +2419,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                 buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_PRE_SHARED_KEY, {
                     ptls_buffer_push_block(sendbuf, 2, {
                         ptls_buffer_push_block(sendbuf, 2, {
-                            if (mode == ENCODE_CH_MODE_OUTER && ech->state != PTLS_ECH_STATE_GREASE) {
+                            if (grease_psk) {
                                 if ((ret = ptls_buffer_reserve(sendbuf, psk_identity.len)) != 0)
                                     goto Exit;
                                 ctx->random_bytes(sendbuf->base + sendbuf->off, psk_identity.len);
@@ -2382,7 +2429,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                             }
                         });
                         uint32_t age;
-                        if (mode == ENCODE_CH_MODE_OUTER && ech->state != PTLS_ECH_STATE_GREASE) {
+                        if (grease_psk) {
                             ctx->random_bytes(&age, sizeof(age));
                         } else {
                             age = obfuscated_ticket_age;
@@ -2409,16 +2456,16 @@ Exit:
 }
 
 /**
- * Feeds the CH message into the hash, computing the PSK binder if necessary. `binder_key` must be derived before calling this
- * function.
+ * Feeds the CH message into the hash. If `binder_key` is non-NULL, the PSK binder is computed using that key, which must be derived
+ * before calling this function.
  */
-static int update_ch_hash_and_binder(ptls_key_schedule_t *ks, uint8_t *ch, size_t ch_start, size_t ch_end, int has_psk,
-                                     uint8_t *binder_key, int is_outer)
+static int update_ch_hash_and_binder(ptls_key_schedule_t *ks, uint8_t *ch, size_t ch_start, size_t ch_end, uint8_t *binder_key,
+                                     int is_outer)
 {
     int ret = 0;
     size_t hash_off = ch_start;
 
-    if (has_psk) {
+    if (binder_key != NULL) {
         size_t psk_binder_off = ch_end - (3 + ks->hashes[0].algo->digest_size);
         ptls__key_schedule_update_hash(ks, ch + hash_off, psk_binder_off - hash_off, is_outer);
         hash_off = psk_binder_off;
@@ -2449,6 +2496,13 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
 
     if (tls->server_name != NULL && !ptls_server_name_is_ipaddr(tls->server_name))
         sni_name = tls->server_name;
+
+    /* When ECH has been rejected by HelloRetryRequest, the second ClientHello is an updated ClientHelloOuter (RFC 9849 Section
+     * 6.1.6). It is built as an ordinary ClientHello using the outer client_random and transcript, but the server name and the PSK
+     * (see `encode_client_hello`) have to be those of ClientHelloOuter, so that the protected values are not exposed. */
+    int ech_rejected_by_hrr = is_second_flight && tls->ech.state == PTLS_ECH_STATE_OFFERED && tls->ech.aead == NULL;
+    if (ech_rejected_by_hrr)
+        sni_name = tls->ech.client.public_name;
 
     /* try to use ECH (ignore broken ECHConfigList; it is delivered insecurely) */
     if (properties != NULL) {
@@ -2564,13 +2618,12 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
                                    tls->key_schedule->hashes[0].algo->digest_size, cookie, tls->client.using_early_data)) != 0)
         goto Exit;
 
-    /* update the message hash, filling in the PSK binder HMAC if necessary */
-    if (psk.secret.base != NULL) {
-        if ((ret = derive_secret_with_empty_digest(tls->key_schedule, binder_key, psk.label)) != 0)
-            goto Exit;
-    }
+    /* update the message hash, filling in the PSK binder HMAC if necessary (the binder of a GREASE PSK is left random) */
+    int use_binder = psk.secret.base != NULL && !ech_rejected_by_hrr;
+    if (use_binder && (ret = derive_secret_with_empty_digest(tls->key_schedule, binder_key, psk.label)) != 0)
+        goto Exit;
     if ((ret = update_ch_hash_and_binder(tls->key_schedule, emitter->buf->base, mess_start, emitter->buf->off,
-                                         psk.secret.base != NULL, binder_key, 0)) != 0)
+                                         use_binder ? binder_key : NULL, 0)) != 0)
         goto Exit;
 
     /* ECH */
@@ -2643,7 +2696,7 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
             ptls_aead_free(tls->ech.aead);
             tls->ech.aead = NULL;
             if ((ret = update_ch_hash_and_binder(tls->key_schedule, emitter->buf->base, mess_start, emitter->buf->off,
-                                                     psk.secret.base != NULL, binder_key, 0)) != 0)
+                                                 use_binder ? binder_key : NULL, 0)) != 0)
                 goto Exit;
         } else {
             /* update outer hash */
@@ -2685,7 +2738,8 @@ ptls_cipher_suite_t *ptls_find_cipher_suite(ptls_cipher_suite_t **cipher_suites,
     return *cs;
 }
 
-static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, const uint8_t *src, const uint8_t *const end)
+static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, const uint8_t *src, const uint8_t *const end,
+                               ptls_handshake_properties_t *properties)
 {
     int ret;
 
@@ -2825,6 +2879,12 @@ static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, c
                               src = end;
                               break;
                           default:
+                              /* RFC 9846 Section 4.3: extension responses not requested by the client MUST be rejected; this
+                               * applies to both ServerHello and HelloRetryRequest */
+                              if (!client_sent_additional_extension(properties, exttype)) {
+                                  ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                                  goto Exit;
+                              }
                               src = end;
                               break;
                           }
@@ -2968,13 +3028,18 @@ static int client_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
     ptls_iovec_t ecdh_secret = {NULL};
     int ret;
 
-    if ((ret = decode_server_hello(tls, &sh, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len)) != 0)
+    if ((ret = decode_server_hello(tls, &sh, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len, properties)) !=
+        0)
         goto Exit;
     if (!(sh.legacy_session_id.len == tls->client.legacy_session_id.len &&
           ptls_mem_equal(sh.legacy_session_id.base, tls->client.legacy_session_id.base, tls->client.legacy_session_id.len))) {
         ret = PTLS_ALERT_ILLEGAL_PARAMETER;
         goto Exit;
     }
+
+    /* discard the early exporter secret unless the PSK is used */
+    if (sh.is_retry_request || !tls->is_psk_handshake)
+        free_exporter_master_secret(tls, 1);
 
     if (sh.is_retry_request) {
         if ((ret = key_schedule_select_cipher(tls->key_schedule, tls->cipher_suite, 0, &tls->ctx->pre_shared_key.secret)) != 0)
@@ -3127,11 +3192,29 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             }
             break;
         case PTLS_EXTENSION_TYPE_ALPN:
+            /* the server can only select one of the protocols that we offered, if any (RFC 9846 Section 4.2, RFC 7301 Section
+             * 3.2) */
+            if (properties != NULL && properties->client.negotiated_protocols.count == 0) {
+                ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                goto Exit;
+            }
             ptls_decode_block(src, end, 2, {
                 ptls_decode_open_block(src, end, 1, {
                     if (src == end) {
                         ret = PTLS_ALERT_DECODE_ERROR;
                         goto Exit;
+                    }
+                    if (properties != NULL) {
+                        size_t i;
+                        for (i = 0; i != properties->client.negotiated_protocols.count; ++i) {
+                            ptls_iovec_t offered = properties->client.negotiated_protocols.list[i];
+                            if (offered.len == end - src && memcmp(offered.base, src, offered.len) == 0)
+                                break;
+                        }
+                        if (i == properties->client.negotiated_protocols.count) {
+                            ret = PTLS_ALERT_ILLEGAL_PARAMETER;
+                            goto Exit;
+                        }
                     }
                     if ((ret = ptls_set_negotiated_protocol(tls, (const char *)src, end - src)) != 0)
                         goto Exit;
@@ -3151,6 +3234,10 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             skip_early_data = 0;
             break;
         case PTLS_EXTENSION_TYPE_SERVER_CERTIFICATE_TYPE:
+            if (!tls->ctx->use_raw_public_keys) {
+                ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                goto Exit;
+            }
             if (end - src != 1) {
                 ret = PTLS_ALERT_DECODE_ERROR;
                 goto Exit;
@@ -3182,6 +3269,14 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             src = end;
         } break;
         default:
+            /* RFC 9846 Section 4.3: extension responses not requested by the client MUST be rejected; among the extensions that
+             * picotls sends, supported_groups and ticket_request are those to which the server might respond but are ignored */
+            if (!((type == PTLS_EXTENSION_TYPE_SUPPORTED_GROUPS && tls->ctx->key_exchanges != NULL) ||
+                  (type == PTLS_EXTENSION_TYPE_TICKET_REQUEST && client_sends_ticket_request(tls->ctx)) ||
+                  client_sent_additional_extension(properties, type))) {
+                ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                goto Exit;
+            }
             if (should_collect_unknown_extension(tls, properties, type)) {
                 if (unknown_extensions == &no_unknown_extensions) {
                     if ((unknown_extensions = malloc(sizeof(*unknown_extensions) * (MAX_UNKNOWN_EXTENSIONS + 1))) == NULL) {
@@ -3193,9 +3288,9 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
                 if ((ret = collect_unknown_extension(tls, type, src, end, unknown_extensions)) != 0)
                     goto Exit;
             }
+            src = end;
             break;
         }
-        src = end;
     });
 
     if (server_offered_cert_type !=
@@ -3404,7 +3499,8 @@ static int client_handle_certificate_request(ptls_t *tls, ptls_iovec_t message, 
     return PTLS_ERROR_IN_PROGRESS;
 }
 
-static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end, int *got_certs)
+static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end, ptls_handshake_properties_t *properties,
+                              int *got_certs)
 {
     ptls_iovec_t certs[16];
     size_t num_certs = 0;
@@ -3434,10 +3530,23 @@ static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *en
                     (ret = tls->ctx->on_extension->cb(tls->ctx->on_extension, tls, PTLS_HANDSHAKE_TYPE_CERTIFICATE, type,
                                                       ptls_iovec_init(src, end - src))) != 0)
                     goto Exit;
+                /* RFC 9846 Section 4.5.1: extensions in the Certificate message from the server MUST correspond to ones from the
+                 * ClientHello message; picotls does not send such extensions by itself */
+                if (!ptls_is_server(tls) && !client_sent_additional_extension(properties, type)) {
+                    ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                    goto Exit;
+                }
                 src = end;
             });
         }
     });
+
+    /* servers are forbidden to send an empty Certificate message; clients might refuse the server's request and send one (RFC 9846
+     * Section 4.5.1.3) */
+    if (!ptls_is_server(tls) && num_certs == 0) {
+        ret = PTLS_ALERT_DECODE_ERROR;
+        goto Exit;
+    }
 
     if (tls->ctx->verify_certificate != NULL) {
         const char *server_name = NULL;
@@ -3459,23 +3568,24 @@ Exit:
     return ret;
 }
 
-static int client_do_handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end)
+static int client_do_handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end,
+                                        ptls_handshake_properties_t *properties)
 {
     int got_certs, ret;
 
-    if ((ret = handle_certificate(tls, src, end, &got_certs)) != 0)
+    if ((ret = handle_certificate(tls, src, end, properties, &got_certs)) != 0)
         return ret;
-    if (!got_certs)
-        return PTLS_ALERT_ILLEGAL_PARAMETER;
+    assert(got_certs);
 
     return 0;
 }
 
-static int client_handle_certificate(ptls_t *tls, ptls_iovec_t message)
+static int client_handle_certificate(ptls_t *tls, ptls_iovec_t message, ptls_handshake_properties_t *properties)
 {
     int ret;
 
-    if ((ret = client_do_handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len)) != 0)
+    if ((ret = client_do_handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len,
+                                            properties)) != 0)
         return ret;
 
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
@@ -3484,7 +3594,7 @@ static int client_handle_certificate(ptls_t *tls, ptls_iovec_t message)
     return PTLS_ERROR_IN_PROGRESS;
 }
 
-static int client_handle_compressed_certificate(ptls_t *tls, ptls_iovec_t message)
+static int client_handle_compressed_certificate(ptls_t *tls, ptls_iovec_t message, ptls_handshake_properties_t *properties)
 {
     const uint8_t *src = message.base + PTLS_HANDSHAKE_HEADER_SIZE, *const end = message.base + message.len;
     uint16_t algo;
@@ -3519,7 +3629,7 @@ static int client_handle_compressed_certificate(ptls_t *tls, ptls_iovec_t messag
     });
 
     /* handle */
-    if ((ret = client_do_handle_certificate(tls, uncompressed, uncompressed + uncompressed_size)) != 0)
+    if ((ret = client_do_handle_certificate(tls, uncompressed, uncompressed + uncompressed_size, properties)) != 0)
         goto Exit;
 
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
@@ -3535,7 +3645,8 @@ static int server_handle_certificate(ptls_t *tls, ptls_iovec_t message)
 {
     int got_certs, ret;
 
-    if ((ret = handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len, &got_certs)) != 0)
+    if ((ret = handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len, NULL, &got_certs)) !=
+        0)
         return ret;
 
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
@@ -3717,7 +3828,7 @@ static int client_handle_new_session_ticket(ptls_t *tls, ptls_iovec_t message)
     ptls_buffer_push_block(&ticket_buf, 2, {
         if ((ret = ptls_buffer_reserve(&ticket_buf, tls->key_schedule->hashes[0].algo->digest_size)) != 0)
             goto Exit;
-        if ((ret = derive_resumption_secret(tls->key_schedule, ticket_buf.base + ticket_buf.off, ticket_nonce)) != 0)
+        if ((ret = derive_resumption_secret(tls, ticket_buf.base + ticket_buf.off, ticket_nonce)) != 0)
             goto Exit;
         ticket_buf.off += tls->key_schedule->hashes[0].algo->digest_size;
     });
@@ -3746,6 +3857,11 @@ static int client_hello_decode_server_name(ptls_iovec_t *name, const uint8_t **s
             ptls_decode_open_block(*src, end, 2, {
                 switch (type) {
                 case PTLS_SERVER_NAME_TYPE_HOSTNAME:
+                    /* RFC 6066 Section 3: "The ServerNameList MUST NOT contain more than one name of the same name_type." */
+                    if (name->base != NULL) {
+                        ret = PTLS_ALERT_ILLEGAL_PARAMETER;
+                        goto Exit;
+                    }
                     if (end - *src == 0) {
                         ret = PTLS_ALERT_DECODE_ERROR;
                         goto Exit;
@@ -4263,8 +4379,9 @@ static int check_client_hello_constraints(ptls_context_t *ctx, struct st_ptls_cl
     if (is_second_flight && !ptls_mem_equal(ch->random_bytes, prev_random, PTLS_HELLO_RANDOM_SIZE))
         return PTLS_ALERT_HANDSHAKE_FAILURE;
 
-    /* bail out if CH cannot be handled as TLS 1.3 */
-    if (!is_supported_version(ch->selected_version)) {
+    /* Bail out if CH cannot be handled as TLS 1.3. TLS 1.3 CH is identified by legacy_version being 0x0303 in addition to
+     * supported_versions selecting TLS 1.3 (RFC 9846 Section 4.2.2). */
+    if (!(ch->legacy_version == 0x0303 && is_supported_version(ch->selected_version))) {
         /* ECH: server MUST abort with an "illegal_parameter" alert if the client offers TLS 1.2 or below (draft-15 7.1) */
         if (ech_is_inner_ch)
             return PTLS_ALERT_ILLEGAL_PARAMETER;
@@ -4280,11 +4397,6 @@ static int check_client_hello_constraints(ptls_context_t *ctx, struct st_ptls_cl
 
     /* Check TLS 1.3-specific constraints. Hereafter, we might exit without calling on_client_hello. That's fine because this CH is
      * ought to be rejected. */
-    if (ch->legacy_version <= 0x0300) {
-        /* RFC 8446 Appendix D.5: any endpoint receiving a Hello message with legacy_version set to 0x0300 MUST abort the handshake
-         * with a "protocol_version" alert. */
-        return PTLS_ALERT_PROTOCOL_VERSION;
-    }
     if (!(ch->compression_methods.count == 1 && ch->compression_methods.ids[0] == 0))
         return PTLS_ALERT_ILLEGAL_PARAMETER;
     /* pre-shared key */
@@ -4473,19 +4585,18 @@ static int calc_cookie_signature(ptls_t *tls, ptls_handshake_properties_t *prope
     if ((hctx = ptls_hmac_create(algo, properties->server.cookie.key, algo->digest_size)) == NULL)
         return PTLS_ERROR_NO_MEMORY;
 
-#define UPDATE_BLOCK(p, _len)                                                                                                      \
-    do {                                                                                                                           \
-        size_t len = (_len);                                                                                                       \
-        assert(len < UINT8_MAX);                                                                                                   \
-        uint8_t len8 = (uint8_t)len;                                                                                               \
-        hctx->update(hctx, &len8, 1);                                                                                              \
-        hctx->update(hctx, (p), len);                                                                                              \
-    } while (0)
 #define UPDATE16(_v)                                                                                                               \
     do {                                                                                                                           \
         uint16_t v = (_v);                                                                                                         \
         uint8_t b[2] = {v >> 8, v & 0xff};                                                                                         \
         hctx->update(hctx, b, 2);                                                                                                  \
+    } while (0)
+#define UPDATE_BLOCK(p, _len)                                                                                                      \
+    do {                                                                                                                           \
+        size_t len = (_len);                                                                                                       \
+        assert(len <= UINT16_MAX);                                                                                                 \
+        UPDATE16(len);                                                                                                             \
+        hctx->update(hctx, (p), len);                                                                                              \
     } while (0)
 
     UPDATE_BLOCK(tls->client_random, sizeof(tls->client_random));
@@ -4745,6 +4856,12 @@ static int server_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
                 goto Exit;
         });
     }
+    /* If the HelloRetryRequest selected a group, the second ClientHello must offer a key share for that group (RFC 9846 Section
+     * 4.2.2, 4.3.8). `tls->key_share` retains the group that the server has selected; see below. */
+    if (is_second_flight && tls->key_share != NULL && key_share.algorithm != tls->key_share) {
+        ret = PTLS_ALERT_ILLEGAL_PARAMETER;
+        goto Exit;
+    }
 
     if (!is_second_flight) {
         ptls_key_exchange_algorithm_t *negotiated_group = NULL;
@@ -4887,6 +5004,7 @@ static int server_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
                 ret = PTLS_ERROR_STATELESS_RETRY;
             } else {
                 tls->state = PTLS_STATE_SERVER_EXPECT_SECOND_CLIENT_HELLO;
+                tls->key_share = negotiated_group;
                 if (ch->psk.early_data_indication)
                     tls->server.early_data_skipped_bytes = 0;
                 ret = PTLS_ERROR_IN_PROGRESS;
@@ -4949,8 +5067,10 @@ static int server_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
         }
     }
 
-    /* determine number of tickets to send; none when client authentication is required, as resumption is refused */
-    if (ch->psk.ke_modes != 0 && tls->ctx->ticket_lifetime != 0 && !tls->ctx->require_client_authentication) {
+    /* determine the number of tickets to send; none when client authentication is required, as resumption is refused, or when an
+     * external PSK is configured, as every handshake uses that PSK */
+    if (ch->psk.ke_modes != 0 && tls->ctx->ticket_lifetime != 0 && !tls->ctx->require_client_authentication &&
+        tls->ctx->pre_shared_key.identity.base == NULL) {
         if (ch->ticket_request.new_session_count != 0) {
             tls->server.num_tickets_to_send =
                 tls->is_psk_handshake ? ch->ticket_request.resumption_count : ch->ticket_request.new_session_count;
@@ -5757,6 +5877,7 @@ void ptls_free(ptls_t *tls)
             tls->client.key_share_ctx->on_exchange(&tls->client.key_share_ctx, 1, NULL, ptls_iovec_init(NULL, 0));
         if (tls->client.certificate_request.context.base != NULL)
             free(tls->client.certificate_request.context.base);
+        free(tls->ech.client.public_name);
     }
     if (tls->certificate_verify.cb != NULL)
         tls->certificate_verify.cb(tls->certificate_verify.verify_ctx, 0, ptls_iovec_init(NULL, 0), ptls_iovec_init(NULL, 0));
@@ -5927,10 +6048,10 @@ static int handle_client_handshake_message(ptls_t *tls, ptls_message_emitter_t *
     case PTLS_STATE_CLIENT_EXPECT_CERTIFICATE:
         switch (type) {
         case PTLS_HANDSHAKE_TYPE_CERTIFICATE:
-            ret = client_handle_certificate(tls, message);
+            ret = client_handle_certificate(tls, message, properties);
             break;
         case PTLS_HANDSHAKE_TYPE_COMPRESSED_CERTIFICATE:
-            ret = client_handle_compressed_certificate(tls, message);
+            ret = client_handle_compressed_certificate(tls, message, properties);
             break;
         default:
             ret = PTLS_ALERT_UNEXPECTED_MESSAGE;
@@ -6510,7 +6631,6 @@ Exit:
 
 int ptls_export_secret(ptls_t *tls, void *output, size_t outlen, const char *label, ptls_iovec_t context_value, int is_early)
 {
-    ptls_hash_algorithm_t *algo = tls->key_schedule->hashes[0].algo;
     uint8_t *master_secret = is_early ? tls->exporter_master_secret.early : tls->exporter_master_secret.one_rtt,
             derived_secret[PTLS_MAX_DIGEST_SIZE], context_value_hash[PTLS_MAX_DIGEST_SIZE];
     int ret;
@@ -6531,6 +6651,8 @@ int ptls_export_secret(ptls_t *tls, void *output, size_t outlen, const char *lab
         }
         return ret;
     }
+
+    ptls_hash_algorithm_t *algo = tls->key_schedule->hashes[0].algo;
 
     if ((ret = ptls_calc_hash(algo, context_value_hash, context_value.base, context_value.len)) != 0)
         return ret;

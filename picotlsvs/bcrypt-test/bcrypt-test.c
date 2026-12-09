@@ -644,6 +644,56 @@ int test_cipher_pair(char const *name1, char const *name2, ptls_cipher_algorithm
     return ret;
 }
 
+/* Test of the CTR counter carry: starting from an all-0xff counter, the second block must use an all-zero counter (the carry
+ * propagates through every byte). The keystream of bcrypt is compared with that of minicrypto.
+ */
+
+int test_ctr_counter_wrap(char const *name1, char const *name2, ptls_cipher_algorithm_t *b1, ptls_cipher_algorithm_t *b2)
+{
+    BYTE key[32];
+    BYTE iv[16];
+    BYTE zeros[48];
+    BYTE out1[48];
+    BYTE out2[48];
+    ptls_cipher_context_t *ctx1 = NULL;
+    ptls_cipher_context_t *ctx2 = NULL;
+    int ret = 0;
+
+    assert(sizeof(key) >= b1->key_size);
+    assert(sizeof(iv) == b1->block_size); /* bcrypt CTR declares iv_size as 0 and uses block_size bytes of IV */
+
+    memset(key, 'k', sizeof(key));
+    memset(iv, 0xff, sizeof(iv));
+    memset(zeros, 0, sizeof(zeros));
+    memset(out1, '1', sizeof(out1));
+    memset(out2, '2', sizeof(out2));
+
+    ctx1 = ptls_cipher_new(b1, 1, key);
+    ctx2 = ptls_cipher_new(b2, 1, key);
+    if (ctx1 == NULL || ctx2 == NULL) {
+        ret = -1;
+    } else {
+        ptls_cipher_init(ctx1, iv);
+        ptls_cipher_init(ctx2, iv);
+        /* three blocks: counters ff..ff, 00..00, 00..01 */
+        ptls_cipher_encrypt(ctx1, out1, zeros, sizeof(zeros));
+        ptls_cipher_encrypt(ctx2, out2, zeros, sizeof(zeros));
+        if (memcmp(out1, out2, sizeof(out1)) != 0) {
+            printf("For %s -> %s, keystream differs after the counter wraps\n", name1, name2);
+            ret = -1;
+        } else {
+            printf("For %s -> %s, counter wrap test passes.\n", name1, name2);
+        }
+    }
+
+    if (ctx1 != NULL)
+        ptls_cipher_free(ctx1);
+    if (ctx2 != NULL)
+        ptls_cipher_free(ctx2);
+
+    return ret;
+}
+
 /* Test of the hash functions
  */
 
@@ -769,6 +819,108 @@ Exit:
     return ret;
 }
 
+/* Test of the key exchange functions.
+ * The client side uses `client->create` and `on_exchange`, the server side uses `server->exchange`; both sides must derive the
+ * same secret. When client and server are different implementations (bcrypt and minicrypto), this also verifies the encoding of
+ * the public keys and the byte order of the shared secret.
+ */
+
+int test_key_exchange(char const *client_name, char const *server_name, ptls_key_exchange_algorithm_t *client,
+                      ptls_key_exchange_algorithm_t *server)
+{
+    ptls_key_exchange_context_t *ctx = NULL;
+    ptls_iovec_t server_pubkey = {NULL}, server_secret = {NULL}, client_secret = {NULL};
+    int ret;
+
+    if ((ret = client->create(client, &ctx)) != 0) {
+        printf("For %s -> %s, create fails, ret = %d\n", client_name, server_name, ret);
+        goto Exit;
+    }
+    if ((ret = server->exchange(server, &server_pubkey, &server_secret, ctx->pubkey)) != 0) {
+        printf("For %s -> %s, exchange fails, ret = %d\n", client_name, server_name, ret);
+        goto Exit;
+    }
+    if ((ret = ctx->on_exchange(&ctx, 1, &client_secret, server_pubkey)) != 0) {
+        printf("For %s -> %s, on_exchange fails, ret = %d\n", client_name, server_name, ret);
+        goto Exit;
+    }
+    if (client_secret.len != server_secret.len || memcmp(client_secret.base, server_secret.base, client_secret.len) != 0) {
+        printf("For %s -> %s, client secret does not match server secret\n", client_name, server_name);
+        ret = -1;
+        goto Exit;
+    }
+    printf("For %s -> %s, key exchange test passes.\n", client_name, server_name);
+
+Exit:
+    if (ctx != NULL)
+        ctx->on_exchange(&ctx, 1, NULL, ptls_iovec_init(NULL, 0));
+    free(server_pubkey.base);
+    free(server_secret.base);
+    free(client_secret.base);
+    return ret;
+}
+
+/* Verifies that malformed or invalid public keys of the peer are rejected, by both `exchange` and `on_exchange`. */
+
+int test_key_exchange_reject_one(char const *name, ptls_key_exchange_algorithm_t *algo, char const *what, ptls_iovec_t peerkey)
+{
+    ptls_key_exchange_context_t *ctx = NULL;
+    ptls_iovec_t pubkey = {NULL}, secret = {NULL};
+    int ret = 0;
+
+    if (algo->exchange(algo, &pubkey, &secret, peerkey) == 0) {
+        printf("For %s, exchange accepts %s\n", name, what);
+        ret = -1;
+    }
+    free(pubkey.base);
+    free(secret.base);
+    secret = ptls_iovec_init(NULL, 0);
+
+    if (algo->create(algo, &ctx) != 0) {
+        printf("For %s, create fails\n", name);
+        return -1;
+    }
+    if (ctx->on_exchange(&ctx, 1, &secret, peerkey) == 0) {
+        printf("For %s, on_exchange accepts %s\n", name, what);
+        ret = -1;
+    }
+    free(secret.base);
+
+    return ret;
+}
+
+int test_key_exchange_reject(char const *name, ptls_key_exchange_algorithm_t *algo)
+{
+    ptls_key_exchange_context_t *ctx = NULL;
+    uint8_t bad[1 + 2 * 66];
+    size_t len;
+    int ret = 0;
+
+    /* obtain a valid public key to start from */
+    if (algo->create(algo, &ctx) != 0) {
+        printf("For %s, create fails\n", name);
+        return -1;
+    }
+    len = ctx->pubkey.len;
+    assert(len <= sizeof(bad));
+    memcpy(bad, ctx->pubkey.base, len);
+    ctx->on_exchange(&ctx, 1, NULL, ptls_iovec_init(NULL, 0));
+
+    /* truncated */
+    ret |= test_key_exchange_reject_one(name, algo, "a truncated key", ptls_iovec_init(bad, len - 1));
+    /* not an uncompressed point */
+    bad[0] = 0x02;
+    ret |= test_key_exchange_reject_one(name, algo, "a compressed-point prefix", ptls_iovec_init(bad, len));
+    bad[0] = 0x04;
+    /* not on the curve: flip a bit of Y */
+    bad[len - 1] ^= 0x01;
+    ret |= test_key_exchange_reject_one(name, algo, "a point not on the curve", ptls_iovec_init(bad, len));
+
+    if (ret == 0)
+        printf("For %s, invalid public keys are rejected.\n", name);
+    return ret;
+}
+
 /* Minimal test program for the bcrypt functions.
  * Need to add tests for the SHA256 and SHA384 implementations.
  */
@@ -782,6 +934,8 @@ int main()
 
     ret |= test_cipher_pair("bcrypt aes128ctr", "minicrypto aes128ctr", &ptls_bcrypt_aes128ctr, &ptls_minicrypto_aes128ctr, 4);
     ret |= test_cipher_pair("bcrypt aes256ctr", "minicrypto aes256ctr", &ptls_bcrypt_aes256ctr, &ptls_minicrypto_aes256ctr, 4);
+    ret |= test_ctr_counter_wrap("bcrypt aes128ctr", "minicrypto aes128ctr", &ptls_bcrypt_aes128ctr, &ptls_minicrypto_aes128ctr);
+    ret |= test_ctr_counter_wrap("bcrypt aes256ctr", "minicrypto aes256ctr", &ptls_bcrypt_aes256ctr, &ptls_minicrypto_aes256ctr);
         
     ret |= test_one_aead(&ptls_bcrypt_aes128gcm, BCRYPT_AES_ALGORITHM, BCRYPT_CHAIN_MODE_GCM, sizeof(BCRYPT_CHAIN_MODE_GCM));
 
@@ -791,6 +945,16 @@ int main()
     ret |= test_hash_calc("bcrypt sha384", "minicrypto sha384", &ptls_bcrypt_sha384, &ptls_minicrypto_sha384);
     ret |= test_hash_modes("bcrypt sha256", "minicrypto sha256", &ptls_bcrypt_sha256, &ptls_minicrypto_sha256);
     ret |= test_hash_modes("bcrypt sha384", "minicrypto sha384", &ptls_bcrypt_sha384, &ptls_minicrypto_sha384);
+
+    ret |= test_key_exchange("bcrypt secp256r1", "bcrypt secp256r1", &ptls_bcrypt_secp256r1, &ptls_bcrypt_secp256r1);
+    ret |= test_key_exchange("bcrypt secp384r1", "bcrypt secp384r1", &ptls_bcrypt_secp384r1, &ptls_bcrypt_secp384r1);
+    ret |= test_key_exchange("bcrypt secp521r1", "bcrypt secp521r1", &ptls_bcrypt_secp521r1, &ptls_bcrypt_secp521r1);
+    ret |= test_key_exchange("bcrypt secp256r1", "minicrypto secp256r1", &ptls_bcrypt_secp256r1, &ptls_minicrypto_secp256r1);
+    ret |= test_key_exchange("minicrypto secp256r1", "bcrypt secp256r1", &ptls_minicrypto_secp256r1, &ptls_bcrypt_secp256r1);
+
+    ret |= test_key_exchange_reject("bcrypt secp256r1", &ptls_bcrypt_secp256r1);
+    ret |= test_key_exchange_reject("bcrypt secp384r1", &ptls_bcrypt_secp384r1);
+    ret |= test_key_exchange_reject("bcrypt secp521r1", &ptls_bcrypt_secp521r1);
 
 #ifdef _DEBUG
     /* the debug heap detects writes past the end of a block, and leaks */
