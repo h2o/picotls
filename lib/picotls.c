@@ -2043,6 +2043,15 @@ Exit:
 }
 
 /**
+ * Returns if the client sends the ticket_request extension (RFC 9149).
+ */
+static int client_sends_ticket_request(ptls_context_t *ctx)
+{
+    return ctx->save_ticket != NULL &&
+           (ctx->ticket_requests.client.new_session_count != 0 || ctx->ticket_requests.client.resumption_count != 0);
+}
+
+/**
  * Returns if the extension of given type has been sent by the client through `ptls_handshake_properties_t::additional_extensions`.
  * When the properties are not supplied, the extension is considered to have been sent.
  */
@@ -2383,8 +2392,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                     ptls_buffer_push_block(sendbuf, 1, { ptls_buffer_push(sendbuf, PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY); });
                 });
             }
-            if (ctx->save_ticket != NULL &&
-                (ctx->ticket_requests.client.new_session_count != 0 || ctx->ticket_requests.client.resumption_count != 0)) {
+            if (client_sends_ticket_request(ctx)) {
                 buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_TICKET_REQUEST, {
                     ptls_buffer_push(sendbuf, ctx->ticket_requests.client.new_session_count,
                                      ctx->ticket_requests.client.resumption_count);
@@ -3261,9 +3269,7 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             /* RFC 9846 Section 4.3: extension responses not requested by the client MUST be rejected; among the extensions that
              * picotls sends, supported_groups and ticket_request are those to which the server might respond but are ignored */
             if (!((type == PTLS_EXTENSION_TYPE_SUPPORTED_GROUPS && tls->ctx->key_exchanges != NULL) ||
-                  (type == PTLS_EXTENSION_TYPE_TICKET_REQUEST && tls->ctx->save_ticket != NULL &&
-                   (tls->ctx->ticket_requests.client.new_session_count != 0 ||
-                    tls->ctx->ticket_requests.client.resumption_count != 0)) ||
+                  (type == PTLS_EXTENSION_TYPE_TICKET_REQUEST && client_sends_ticket_request(tls->ctx)) ||
                   client_sent_additional_extension(properties, type))) {
                 ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
                 goto Exit;
