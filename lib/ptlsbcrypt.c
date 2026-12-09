@@ -477,14 +477,14 @@ static void ptls_bcrypt_aead_get_iv(ptls_aead_context_t *_ctx, void *iv)
 {
     struct ptls_bcrypt_aead_context_t *ctx = (struct ptls_bcrypt_aead_context_t *)_ctx;
 
-    memcpy(iv, ctx->bctx.iv, ctx->super.algo->iv_size);
+    memcpy(iv, ctx->bctx.iv_static, ctx->super.algo->iv_size);
 }
 
 static void ptls_bcrypt_aead_set_iv(ptls_aead_context_t *_ctx, const void *iv)
 {
     struct ptls_bcrypt_aead_context_t *ctx = (struct ptls_bcrypt_aead_context_t *)_ctx;
 
-    memcpy(ctx->bctx.iv, iv, ctx->super.algo->iv_size);
+    memcpy(ctx->bctx.iv_static, iv, ctx->super.algo->iv_size);
 }
 
 static int ptls_bcrypt_aead_setup_crypto(ptls_aead_context_t *_ctx, int is_enc, const void *key, const void *iv,
@@ -539,10 +539,10 @@ static int ptls_bcrypt_aead_setup_crypto(ptls_aead_context_t *_ctx, int is_enc, 
 
     if (BCRYPT_SUCCESS(ret)) {
         memcpy(ctx->bctx.iv_static, iv, ctx->super.algo->iv_size);
+        ctx->super.dispose_crypto = ptls_bcrypt_aead_dispose_crypto;
+        ctx->super.do_get_iv = ptls_bcrypt_aead_get_iv;
+        ctx->super.do_set_iv = ptls_bcrypt_aead_set_iv;
         if (is_enc) {
-            ctx->super.dispose_crypto = ptls_bcrypt_aead_dispose_crypto;
-            ctx->super.do_get_iv = ptls_bcrypt_aead_get_iv;
-            ctx->super.do_set_iv = ptls_bcrypt_aead_set_iv;
             ctx->super.do_decrypt = NULL;
             ctx->super.do_encrypt_init = ptls_bcrypt_aead_do_encrypt_init;
             ctx->super.do_encrypt_update = ptls_bcrypt_aead_do_encrypt_update;
@@ -550,7 +550,6 @@ static int ptls_bcrypt_aead_setup_crypto(ptls_aead_context_t *_ctx, int is_enc, 
             ctx->super.do_encrypt = ptls_bcrypt_do_encrypt;
             ctx->super.do_encrypt_v = ptls_aead__do_encrypt_v;
         } else {
-            ctx->super.dispose_crypto = ptls_bcrypt_aead_dispose_crypto;
             ctx->super.do_decrypt = ptls_bcrypt_aead_do_decrypt;
             ctx->super.do_encrypt_init = NULL;
             ctx->super.do_encrypt_update = NULL;
