@@ -1549,12 +1549,14 @@ static void free_exporter_master_secret(ptls_t *tls, int is_early)
     *slot = NULL;
 }
 
-static int derive_resumption_secret(ptls_key_schedule_t *sched, uint8_t *secret, ptls_iovec_t nonce)
+static int derive_resumption_secret(ptls_t *tls, uint8_t *secret, ptls_iovec_t nonce)
 {
+    ptls_key_schedule_t *sched = tls->key_schedule;
     int ret;
 
     if ((ret = derive_secret(sched, secret, "res master")) != 0)
         goto Exit;
+    log_secret(tls, "RESUMPTION_MASTER_SECRET", ptls_iovec_init(secret, sched->hashes[0].algo->digest_size));
     if ((ret = ptls_hkdf_expand_label(sched->hashes[0].algo, secret, sched->hashes[0].algo->digest_size,
                                       ptls_iovec_init(secret, sched->hashes[0].algo->digest_size), "resumption", nonce, NULL)) != 0)
         goto Exit;
@@ -1770,10 +1772,11 @@ static void log_client_random(ptls_t *tls)
 #define SESSION_IDENTIFIER_MAGIC "ptls0001" /* the number should be changed upon incompatible format change */
 #define SESSION_IDENTIFIER_MAGIC_SIZE (sizeof(SESSION_IDENTIFIER_MAGIC) - 1)
 
-static int encode_session_identifier(ptls_context_t *ctx, ptls_buffer_t *buf, uint32_t ticket_age_add, ptls_iovec_t ticket_nonce,
-                                     ptls_key_schedule_t *sched, const char *server_name, uint16_t key_exchange_id, uint16_t csid,
+static int encode_session_identifier(ptls_t *tls, ptls_buffer_t *buf, uint32_t ticket_age_add, ptls_iovec_t ticket_nonce,
+                                     const char *server_name, uint16_t key_exchange_id, uint16_t csid,
                                      const char *negotiated_protocol)
 {
+    ptls_context_t *ctx = tls->ctx;
     int ret = 0;
 
     ptls_buffer_push_block(buf, 2, {
@@ -1783,11 +1786,11 @@ static int encode_session_identifier(ptls_context_t *ctx, ptls_buffer_t *buf, ui
         ptls_buffer_push64(buf, ctx->get_time->cb(ctx->get_time));
         /* resumption master secret */
         ptls_buffer_push_block(buf, 2, {
-            if ((ret = ptls_buffer_reserve(buf, sched->hashes[0].algo->digest_size)) != 0)
+            if ((ret = ptls_buffer_reserve(buf, tls->key_schedule->hashes[0].algo->digest_size)) != 0)
                 goto Exit;
-            if ((ret = derive_resumption_secret(sched, buf->base + buf->off, ticket_nonce)) != 0)
+            if ((ret = derive_resumption_secret(tls, buf->base + buf->off, ticket_nonce)) != 0)
                 goto Exit;
-            buf->off += sched->hashes[0].algo->digest_size;
+            buf->off += tls->key_schedule->hashes[0].algo->digest_size;
         });
         /* key-exchange */
         ptls_buffer_push16(buf, key_exchange_id);
@@ -1970,9 +1973,9 @@ static int send_session_ticket(ptls_t *tls, ptls_message_emitter_t *emitter, uin
 
     /* build the raw nsk */
     if (tls->key_share != NULL &&
-        (ret = encode_session_identifier(tls->ctx, &session_id, ticket_age_add,
-                                         ptls_iovec_init(&ticket_nonce, sizeof(ticket_nonce)), tls->key_schedule, tls->server_name,
-                                         tls->key_share->id, tls->cipher_suite->id, tls->negotiated_protocol)) != 0)
+        (ret = encode_session_identifier(tls, &session_id, ticket_age_add, ptls_iovec_init(&ticket_nonce, sizeof(ticket_nonce)),
+                                         tls->server_name, tls->key_share->id, tls->cipher_suite->id,
+                                         tls->negotiated_protocol)) != 0)
         goto Exit;
 
     /* encrypt and send */
@@ -3825,7 +3828,7 @@ static int client_handle_new_session_ticket(ptls_t *tls, ptls_iovec_t message)
     ptls_buffer_push_block(&ticket_buf, 2, {
         if ((ret = ptls_buffer_reserve(&ticket_buf, tls->key_schedule->hashes[0].algo->digest_size)) != 0)
             goto Exit;
-        if ((ret = derive_resumption_secret(tls->key_schedule, ticket_buf.base + ticket_buf.off, ticket_nonce)) != 0)
+        if ((ret = derive_resumption_secret(tls, ticket_buf.base + ticket_buf.off, ticket_nonce)) != 0)
             goto Exit;
         ticket_buf.off += tls->key_schedule->hashes[0].algo->digest_size;
     });
