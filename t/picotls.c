@@ -779,13 +779,13 @@ static void test_empty_certificate(void)
 
     /* client rejects an empty server Certificate without consulting the verifier */
     test_empty_certificate_verify_calls = 0;
-    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate)) ==
+    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate), NULL) ==
        PTLS_ALERT_DECODE_ERROR);
     ok(test_empty_certificate_verify_calls == 0);
 
     /* without a verifier, the result is the same */
     tlsctx.verify_certificate = NULL;
-    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate)) ==
+    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate), NULL) ==
        PTLS_ALERT_DECODE_ERROR);
 }
 
