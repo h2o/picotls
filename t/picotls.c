@@ -760,6 +760,50 @@ static int test_fragmented_message_record(ptls_t *tls, struct st_ptls_message_em
     return 0;
 }
 
+static size_t test_empty_certificate_verify_calls;
+
+static int test_empty_certificate_verify(ptls_verify_certificate_t *self, ptls_t *tls, const char *server_name,
+                                         int (**verify_sign)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t), void **verify_data,
+                                         ptls_iovec_t *certs, size_t num_certs)
+{
+    ++test_empty_certificate_verify_calls;
+    return 0;
+}
+
+static void test_empty_certificate(void)
+{
+    static const uint8_t empty_certificate[] = {0, 0, 0, 0}; /* empty certificate_request_context and certificate_list */
+    ptls_verify_certificate_t vc = {test_empty_certificate_verify};
+    ptls_context_t tlsctx = {.verify_certificate = &vc};
+    ptls_t tls = {&tlsctx};
+
+    /* client rejects an empty server Certificate without consulting the verifier */
+    test_empty_certificate_verify_calls = 0;
+    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate)) ==
+       PTLS_ALERT_DECODE_ERROR);
+    ok(test_empty_certificate_verify_calls == 0);
+
+    /* without a verifier, the result is the same */
+    tlsctx.verify_certificate = NULL;
+    ok(client_do_handle_certificate(&tls, empty_certificate, empty_certificate + sizeof(empty_certificate)) ==
+       PTLS_ALERT_DECODE_ERROR);
+}
+
+static void test_record_overflow(void)
+{
+    struct st_ptls_record_t rec;
+
+    /* protected records: up to 2^14 + 256 bytes */
+    ok(parse_record_header(&rec, (const uint8_t *)"\x17\x03\x03\x41\x00") == 0);
+    ok(rec.length == 16640);
+    ok(parse_record_header(&rec, (const uint8_t *)"\x17\x03\x03\x41\x01") == PTLS_ALERT_RECORD_OVERFLOW);
+
+    /* plaintext records: up to 2^14 bytes */
+    ok(parse_record_header(&rec, (const uint8_t *)"\x16\x03\x01\x40\x00") == 0);
+    ok(rec.length == 16384);
+    ok(parse_record_header(&rec, (const uint8_t *)"\x16\x03\x01\x40\x01") == PTLS_ALERT_RECORD_OVERFLOW);
+}
+
 static void test_fragmented_message(void)
 {
     ptls_context_t tlsctx = {NULL};
@@ -1079,7 +1123,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
 
     while (ret == PTLS_ERROR_ASYNC_OPERATION) {
         consumed = sbuf.off;
-        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
         ok(ret == PTLS_ERROR_IN_PROGRESS);
         ok(consumed == sbuf.off);
         ok(cbuf.off == 0);
@@ -1093,7 +1137,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     }
 
     consumed = sbuf.off;
-    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
     ok(ret == 0);
     ok(cbuf.off != 0);
     ok(ptls_handshake_is_complete(client));
@@ -1175,20 +1219,17 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
         /* server -> client with update_request */
         ret = ptls_update_key(server, 1);
         ok(ret == 0);
-        ok(server->needs_key_update);
-        ok(server->key_update_send_request);
+        ok(server->pending_key_update == PTLS_PENDING_KEY_UPDATE_SELF_AND_PEER);
         ret = ptls_send(server, &sbuf, "good bye", 8);
         ok(ret == 0);
-        ok(!server->needs_key_update);
-        ok(!server->key_update_send_request);
+        ok(server->pending_key_update == PTLS_PENDING_KEY_UPDATE_NONE);
         consumed = sbuf.off;
         ret = ptls_receive(client, &decbuf, sbuf.base, &consumed);
         ok(ret == 0);
         ok(sbuf.off == consumed);
         ok(decbuf.off == 8);
         ok(memcmp(decbuf.base, "good bye", 8) == 0);
-        ok(client->needs_key_update);
-        ok(!client->key_update_send_request);
+        ok(client->pending_key_update == PTLS_PENDING_KEY_UPDATE_RESPONSE);
         sbuf.off = 0;
         decbuf.off = 0;
         ret = ptls_send(client, &cbuf, "hello", 5);
@@ -1199,8 +1240,44 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
         ok(cbuf.off == consumed);
         ok(decbuf.off == 5);
         ok(memcmp(decbuf.base, "hello", 5) == 0);
+        ok(client->pending_key_update == PTLS_PENDING_KEY_UPDATE_NONE);
         cbuf.off = 0;
         decbuf.off = 0;
+
+        /* Both sides request update. The response to the server's request takes precedence over the client's request, and the
+         * client sends a single KeyUpdate carrying update_not_requested, as the server has already updated its send key. */
+        ok(ptls_update_key(server, 1) == 0);
+        ok(ptls_send(server, &sbuf, "ping", 4) == 0);
+        ok(ptls_update_key(client, 1) == 0);
+        consumed = sbuf.off;
+        ok(ptls_receive(client, &decbuf, sbuf.base, &consumed) == 0);
+        ok(consumed == sbuf.off);
+        ok(client->pending_key_update == PTLS_PENDING_KEY_UPDATE_RESPONSE);
+        ok(ptls_update_key(client, 1) == 0);
+        ok(client->pending_key_update == PTLS_PENDING_KEY_UPDATE_RESPONSE);
+        sbuf.off = 0;
+        decbuf.off = 0;
+        ok(ptls_send(client, &cbuf, "pong", 4) == 0);
+        consumed = cbuf.off;
+        ok(ptls_receive(server, &decbuf, cbuf.base, &consumed) == 0);
+        ok(consumed == cbuf.off);
+        ok(decbuf.off == 4 && memcmp(decbuf.base, "pong", 4) == 0);
+        ok(server->pending_key_update == PTLS_PENDING_KEY_UPDATE_NONE);
+        cbuf.off = 0;
+        decbuf.off = 0;
+
+        /* KeyUpdate with an invalid request_update value, or of an invalid length */
+        uint8_t bad_key_update[] = {PTLS_HANDSHAKE_TYPE_KEY_UPDATE, 0, 0, 1, 2};
+        ok(handle_key_update(client, NULL, ptls_iovec_init(bad_key_update, sizeof(bad_key_update))) ==
+           PTLS_ALERT_ILLEGAL_PARAMETER);
+        bad_key_update[3] = 0;
+        ok(handle_key_update(client, NULL, ptls_iovec_init(bad_key_update, PTLS_HANDSHAKE_HEADER_SIZE)) == PTLS_ALERT_DECODE_ERROR);
+
+        /* Finished with incorrect verify_data, or of an incorrect length */
+        uint8_t bad_finished[PTLS_HANDSHAKE_HEADER_SIZE + PTLS_MAX_DIGEST_SIZE] = {PTLS_HANDSHAKE_TYPE_FINISHED};
+        size_t bad_finished_len = PTLS_HANDSHAKE_HEADER_SIZE + client->key_schedule->hashes[0].algo->digest_size;
+        ok(verify_finished(client, ptls_iovec_init(bad_finished, bad_finished_len)) == PTLS_ALERT_DECRYPT_ERROR);
+        ok(verify_finished(client, ptls_iovec_init(bad_finished, bad_finished_len - 1)) == PTLS_ALERT_DECODE_ERROR);
     }
 
     /* original_server is used for the server-side checks because handshake data is never migrated */
@@ -1446,6 +1523,96 @@ static void test_plaintext_alert(void)
     subtest("to-server-after-handshake", do_test_plaintext_alert, 0, 1);
 }
 
+/**
+ * Protects TLSInnerPlaintext that consists of `content_len` bytes of application data, the content type, and `padding_len` bytes of
+ * padding, using the given traffic key.
+ */
+static void push_protected_appdata_record(ptls_buffer_t *buf, struct st_ptls_traffic_protection_t *enc, size_t content_len,
+                                          size_t padding_len)
+{
+    size_t inner_len = content_len + 1 + padding_len, reclen = inner_len + enc->aead->algo->tag_size;
+    uint8_t *inner = malloc(inner_len), header[5] = {PTLS_CONTENT_TYPE_APPDATA, PTLS_RECORD_VERSION_MAJOR,
+                                                     PTLS_RECORD_VERSION_MINOR, (uint8_t)(reclen >> 8), (uint8_t)reclen};
+
+    assert(inner != NULL);
+    memset(inner, 'A', content_len);
+    inner[content_len] = PTLS_CONTENT_TYPE_APPDATA;
+    memset(inner + content_len + 1, 0, padding_len);
+
+    /* in TLS 1.3, AAD is the record header */
+    if (ptls_buffer_reserve(buf, sizeof(header) + reclen) != 0)
+        assert(!"out of memory");
+    memcpy(buf->base + buf->off, header, sizeof(header));
+    buf->off += sizeof(header);
+    buf->off += ptls_aead_encrypt(enc->aead, buf->base + buf->off, inner, inner_len, enc->seq++, header, sizeof(header));
+
+    free(inner);
+}
+
+/**
+ * Sends a protected record carrying a TLSInnerPlaintext of 2^14 + 1 octets (the maximum, RFC 9846 Section 5.4), followed by one
+ * that is one octet larger. The excess octet is either application data or padding, depending on `use_padding`.
+ */
+static void do_test_inner_plaintext_overflow(int use_padding)
+{
+    ptls_t *client = ptls_new(ctx, 0), *server = ptls_new(ctx_peer, 1);
+    ptls_buffer_t cbuf, sbuf, decbuf;
+    size_t consumed;
+    int ret;
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+    ptls_buffer_init(&decbuf, "", 0);
+
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    ok(ret == 0);
+    ok(consumed == sbuf.off);
+    sbuf.off = 0;
+    consumed = cbuf.off;
+    ret = ptls_receive(server, &decbuf, cbuf.base, &consumed);
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    ok(ptls_handshake_is_complete(server));
+    cbuf.off = 0;
+
+    /* 2^14 + 1 octets is accepted */
+    push_protected_appdata_record(&cbuf, &client->traffic_protection.enc, use_padding ? 16383 : 16384, use_padding ? 1 : 0);
+    consumed = cbuf.off;
+    ret = ptls_receive(server, &decbuf, cbuf.base, &consumed);
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    ok(decbuf.off == (use_padding ? 16383 : 16384));
+    cbuf.off = 0;
+    decbuf.off = 0;
+
+    /* 2^14 + 2 octets is rejected */
+    push_protected_appdata_record(&cbuf, &client->traffic_protection.enc, use_padding ? 16384 : 16385, use_padding ? 1 : 0);
+    consumed = cbuf.off;
+    ret = ptls_receive(server, &decbuf, cbuf.base, &consumed);
+    ok(ret == PTLS_ALERT_RECORD_OVERFLOW);
+    ok(decbuf.off == 0);
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
+    ptls_buffer_dispose(&decbuf);
+    ptls_free(client);
+    ptls_free(server);
+}
+
+static void test_inner_plaintext_overflow(void)
+{
+    subtest("content", do_test_inner_plaintext_overflow, 0);
+    subtest("padding", do_test_inner_plaintext_overflow, 1);
+}
+
 static void test_hrr_handshake(void)
 {
     test_handshake(ptls_iovec_init(NULL, 0), TEST_HANDSHAKE_HRR, 0, 0, 0, 0);
@@ -1466,13 +1633,11 @@ static size_t calc_server_hello_cipher_suite_offset(ptls_buffer_t *buf)
     return cipher_off;
 }
 
-static void test_hrr_selected_group_matches_ch1_key_share(void)
+/**
+ * Sends `hrr` to a client that offers only secp256r1, and checks that the client responds as `expected_ret` indicates.
+ */
+static void do_test_client_handle_hrr(const uint8_t *hrr, size_t hrr_len, int expected_ret)
 {
-    static const uint8_t hrr[] = {0x16, 0x03, 0x03, 0x00, 0x38, 0x02, 0x00, 0x00, 0x34, 0x03, 0x03, 0xcf, 0x21, 0xad, 0x74, 0xe5,
-                                  0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a,
-                                  0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c, 0x00, 0x13, 0x01, 0x00, 0x00,
-                                  0x0c, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x02, 0x00, 0x17};
-
     ok(ctx->key_exchanges[0]->id == PTLS_GROUP_SECP256R1);
     ptls_key_exchange_algorithm_t **key_exchanges_orig = ctx->key_exchanges, *key_exchanges[] = {ctx->key_exchanges[0], NULL};
     ctx->key_exchanges = key_exchanges;
@@ -1498,10 +1663,10 @@ static void test_hrr_selected_group_matches_ch1_key_share(void)
     ok(cbuf.off != 0);
     cbuf.off = 0;
 
-    consumed = sizeof(hrr);
+    consumed = hrr_len;
     ret = ptls_handshake(client, &cbuf, hrr, &consumed, NULL);
-    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
-    ok(consumed == sizeof(hrr));
+    ok(ret == expected_ret);
+    ok(consumed == hrr_len);
 
     ptls_buffer_dispose(&cbuf);
     ptls_free(client);
@@ -1509,6 +1674,121 @@ static void test_hrr_selected_group_matches_ch1_key_share(void)
     ctx->key_exchanges = key_exchanges_orig;
     ctx->cipher_suites = cipher_suites_orig;
     ctx->send_change_cipher_spec = send_change_cipher_spec_orig;
+}
+
+/* when echoing a cookie received in HRR, the second CH can exceed the maximum size of a record */
+static void test_hrr_large_cookie(void)
+{
+    unsigned send_change_cipher_spec_orig = ctx->send_change_cipher_spec;
+    ctx->send_change_cipher_spec = 0;
+
+    ptls_t *client = ptls_new(ctx, 0);
+    ptls_buffer_t cbuf, hrr, records, ch;
+    uint8_t cookie[PTLS_MAX_PLAINTEXT_RECORD_SIZE + 1000];
+    size_t consumed, off, num_records = 0;
+    int cookie_found = 0, ret;
+
+    for (size_t i = 0; i < sizeof(cookie); ++i)
+        cookie[i] = (uint8_t)i;
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&hrr, "", 0);
+    ptls_buffer_init(&records, "", 0);
+    ptls_buffer_init(&ch, "", 0);
+
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    cbuf.off = 0;
+
+    /* build HRR carrying the cookie, and send it using as many records as necessary */
+    ptls_buffer_push(&hrr, PTLS_HANDSHAKE_TYPE_SERVER_HELLO);
+    ptls_buffer_push_block(&hrr, 3, {
+        ptls_buffer_push16(&hrr, 0x0303);
+        ptls_buffer_pushv(&hrr, hello_retry_random, sizeof(hello_retry_random));
+        ptls_buffer_push_block(&hrr, 1, {});
+        ptls_buffer_push16(&hrr, ctx->cipher_suites[0]->id);
+        ptls_buffer_push(&hrr, 0);
+        ptls_buffer_push_block(&hrr, 2, {
+            buffer_push_extension(&hrr, PTLS_EXTENSION_TYPE_SUPPORTED_VERSIONS, { ptls_buffer_push16(&hrr, 0x0304); });
+            buffer_push_extension(&hrr, PTLS_EXTENSION_TYPE_COOKIE,
+                                  { ptls_buffer_push_block(&hrr, 2, { ptls_buffer_pushv(&hrr, cookie, sizeof(cookie)); }); });
+        });
+    });
+    for (off = 0; off < hrr.off; off += PTLS_MAX_PLAINTEXT_RECORD_SIZE) {
+        size_t chunk_size = hrr.off - off < PTLS_MAX_PLAINTEXT_RECORD_SIZE ? hrr.off - off : PTLS_MAX_PLAINTEXT_RECORD_SIZE;
+        buffer_push_record(&records, PTLS_CONTENT_TYPE_HANDSHAKE, { ptls_buffer_pushv(&records, hrr.base + off, chunk_size); });
+    }
+
+    consumed = records.off;
+    ret = ptls_handshake(client, &cbuf, records.base, &consumed, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    ok(consumed == records.off);
+
+    /* the second CH is sent using two records, neither exceeding the maximum size */
+    for (off = 0; off + 5 <= cbuf.off; off += 5 + ntoh16(cbuf.base + off + 3)) {
+        ok(cbuf.base[off] == PTLS_CONTENT_TYPE_HANDSHAKE);
+        ok(ntoh16(cbuf.base + off + 3) <= PTLS_MAX_PLAINTEXT_RECORD_SIZE);
+        ptls_buffer_pushv(&ch, cbuf.base + off + 5, ntoh16(cbuf.base + off + 3));
+        ++num_records;
+    }
+    ok(off == cbuf.off);
+    ok(num_records == 2);
+    ok(ch.base[0] == PTLS_HANDSHAKE_TYPE_CLIENT_HELLO);
+    ok(4 + ntoh24(ch.base + 1) == ch.off);
+    for (off = 0; off + sizeof(cookie) <= ch.off; ++off) {
+        if (memcmp(ch.base + off, cookie, sizeof(cookie)) == 0) {
+            cookie_found = 1;
+            break;
+        }
+    }
+    ok(cookie_found);
+
+Exit:
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&hrr);
+    ptls_buffer_dispose(&records);
+    ptls_buffer_dispose(&ch);
+    ptls_free(client);
+    ctx->send_change_cipher_spec = send_change_cipher_spec_orig;
+}
+
+static void test_hrr_invalid_selected_group(uint16_t selected_group)
+{
+    uint8_t hrr[] = {0x16, 0x03, 0x03, 0x00, 0x38, 0x02, 0x00, 0x00, 0x34, 0x03, 0x03, 0xcf, 0x21, 0xad, 0x74, 0xe5,
+                     0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a,
+                     0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c, 0x00, 0x13, 0x01, 0x00, 0x00,
+                     0x0c, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x02, 0x00, 0x17};
+
+    hrr[sizeof(hrr) - 2] = (uint8_t)(selected_group >> 8);
+    hrr[sizeof(hrr) - 1] = (uint8_t)selected_group;
+
+    do_test_client_handle_hrr(hrr, sizeof(hrr), PTLS_ALERT_ILLEGAL_PARAMETER);
+}
+
+/**
+ * HRR that carries neither key_share nor cookie would not change the ClientHello, and therefore has to be rejected.
+ */
+static void test_hrr_without_change(void)
+{
+    static const uint8_t hrr[] = {0x16, 0x03, 0x03, 0x00, 0x32, 0x02, 0x00, 0x00, 0x2e, 0x03, 0x03, 0xcf, 0x21, 0xad,
+                                  0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2,
+                                  0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33,
+                                  0x9c, 0x00, 0x13, 0x01, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+
+    do_test_client_handle_hrr(hrr, sizeof(hrr), PTLS_ALERT_ILLEGAL_PARAMETER);
+}
+
+/**
+ * HRR that carries a cookie but not key_share is accepted.
+ */
+static void test_hrr_cookie_only(void)
+{
+    static const uint8_t hrr[] = {0x16, 0x03, 0x03, 0x00, 0x3c, 0x02, 0x00, 0x00, 0x38, 0x03, 0x03, 0xcf, 0x21,
+                                  0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+                                  0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+                                  0xc8, 0xa8, 0x33, 0x9c, 0x00, 0x13, 0x01, 0x00, 0x00, 0x10, 0x00, 0x2b, 0x00,
+                                  0x02, 0x03, 0x04, 0x00, 0x2c, 0x00, 0x06, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef};
+
+    do_test_client_handle_hrr(hrr, sizeof(hrr), PTLS_ERROR_IN_PROGRESS);
 }
 
 /**
@@ -1868,7 +2148,8 @@ static void test_resumption_impl(int different_preferred_key_share, int require_
     }
 
     /* psk using saved ticket */
-    test_handshake(saved_tickets[0], TEST_HANDSHAKE_1RTT, 1, 0, require_client_authentication, transfer_session);
+    test_handshake(saved_tickets[0], TEST_HANDSHAKE_1RTT, !require_client_authentication, 0, require_client_authentication,
+                   transfer_session);
     ok(server_sc_callcnt == require_client_authentication); /* client authentication turns off resumption */
     ok(client_sc_callcnt == require_client_authentication);
     if (use_ticket_request && !require_client_authentication) {
@@ -1878,19 +2159,22 @@ static void test_resumption_impl(int different_preferred_key_share, int require_
     }
 
     /* 0-rtt psk using saved ticket */
-    test_handshake(saved_tickets[0], TEST_HANDSHAKE_EARLY_DATA, 1, 0, require_client_authentication, transfer_session);
+    test_handshake(saved_tickets[0], TEST_HANDSHAKE_EARLY_DATA, !require_client_authentication, 0, require_client_authentication,
+                   transfer_session);
     ok(server_sc_callcnt == require_client_authentication); /* client authentication turns off resumption */
     ok(client_sc_callcnt == require_client_authentication);
 
     ctx->require_dhe_on_psk = 1;
 
     /* psk-dhe using saved ticket */
-    test_handshake(saved_tickets[0], TEST_HANDSHAKE_1RTT, 1, 0, require_client_authentication, transfer_session);
+    test_handshake(saved_tickets[0], TEST_HANDSHAKE_1RTT, !require_client_authentication, 0, require_client_authentication,
+                   transfer_session);
     ok(server_sc_callcnt == require_client_authentication); /* client authentication turns off resumption */
     ok(client_sc_callcnt == require_client_authentication);
 
     /* 0-rtt psk-dhe using saved ticket */
-    test_handshake(saved_tickets[0], TEST_HANDSHAKE_EARLY_DATA, 1, 0, require_client_authentication, transfer_session);
+    test_handshake(saved_tickets[0], TEST_HANDSHAKE_EARLY_DATA, !require_client_authentication, 0, require_client_authentication,
+                   transfer_session);
     ok(server_sc_callcnt == require_client_authentication); /* client authentication turns off resumption */
     ok(client_sc_callcnt == require_client_authentication);
 
@@ -1935,6 +2219,57 @@ static void test_async_sign_certificate(void)
     test_full_handshake_impl(0, 1, 0);
 
     ctx_peer->sign_certificate = orig_sc;
+}
+
+static int fail_encrypt_ticket(ptls_encrypt_ticket_t *self, ptls_t *tls, int is_encrypt, ptls_buffer_t *dst, ptls_iovec_t src)
+{
+    return PTLS_ERROR_LIBRARY;
+}
+
+static void test_async_sign_certificate_failure(void)
+{
+    assert(ctx_peer->sign_certificate->cb == sign_certificate);
+    assert(ctx_peer->encrypt_ticket == NULL);
+
+    ptls_sign_certificate_t async_sc = {async_sign_certificate}, *orig_sc = ctx_peer->sign_certificate;
+    ptls_encrypt_ticket_t et = {fail_encrypt_ticket};
+    ptls_save_ticket_t st = {on_save_ticket}, *orig_st = ctx->save_ticket;
+    ctx_peer->sign_certificate = &async_sc;
+    ctx_peer->ticket_lifetime = 86400;
+    ctx_peer->encrypt_ticket = &et;
+    ctx->save_ticket = &st;
+
+    ptls_t *client = ptls_new(ctx, 0), *server = ptls_new(ctx_peer, 1);
+    ptls_buffer_t cbuf, sbuf;
+    size_t consumed;
+    int ret;
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ok(ret == PTLS_ERROR_ASYNC_OPERATION);
+    ok(consumed == cbuf.off);
+
+    /* complete the signature; sending NewSessionTicket fails, upon which the partial flight is discarded and an alert is sent */
+    sbuf.off = 0;
+    ret = ptls_handshake(server, &sbuf, NULL, NULL, NULL);
+    ok(ret == PTLS_ERROR_LIBRARY);
+    ok(sbuf.off == 5 + 2 + 1 + server->traffic_protection.enc.aead->algo->tag_size); /* one encrypted alert record */
+    ok(sbuf.off != 0 && sbuf.base[0] == PTLS_CONTENT_TYPE_APPDATA);
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
+    ptls_free(client);
+    ptls_free(server);
+
+    ctx_peer->sign_certificate = orig_sc;
+    ctx_peer->ticket_lifetime = 0;
+    ctx_peer->encrypt_ticket = NULL;
+    ctx->save_ticket = orig_st;
 }
 
 static void test_enforce_retry(int use_cookie)
@@ -2211,10 +2546,32 @@ static void test_stateless_hrr_aad_change(void)
     ptls_buffer_dispose(&sbuf);
 }
 
-static void test_ech_config_mismatch(void)
+static int buffer_contains(ptls_buffer_t *buf, const char *needle)
+{
+    size_t needle_len = strlen(needle);
+    for (size_t i = 0; i + needle_len <= buf->off; ++i)
+        if (memcmp(buf->base + i, needle, needle_len) == 0)
+            return 1;
+    return 0;
+}
+
+static int ech_rejected_cert_verified_against_public_name;
+
+static int verify_cert_against_public_name(ptls_verify_certificate_t *self, ptls_t *tls, const char *server_name,
+                                           int (**verifier)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t), void **verify_data,
+                                           ptls_iovec_t *certs, size_t num_certs)
+{
+    /* when ECH is rejected, the certificate is validated against ECHConfig.public_name of ECH_ALTERNATIVE_CONFIG_LIST */
+    ech_rejected_cert_verified_against_public_name = server_name != NULL && strcmp(server_name, "example.com") == 0;
+    return 0;
+}
+
+static void test_ech_config_mismatch(int hrr)
 {
     ptls_t *client, *server;
     ptls_buffer_t cbuf, sbuf, decryptbuf;
+    ptls_verify_certificate_t vc = {verify_cert_against_public_name, get_signature_algorithms(NULL)},
+                              *vc_orig = ctx->verify_certificate;
     size_t consumed;
     int ret;
     ptls_iovec_t retry_configs = {NULL};
@@ -2223,6 +2580,10 @@ static void test_ech_config_mismatch(void)
             .configs = ptls_iovec_init((void *)ECH_ALTERNATIVE_CONFIG_LIST, sizeof(ECH_ALTERNATIVE_CONFIG_LIST) - 1),
             .retry_configs = &retry_configs,
         }};
+    ptls_handshake_properties_t server_hs_prop = {.server.enforce_retry = hrr};
+
+    ctx->verify_certificate = &vc;
+    ech_rejected_cert_verified_against_public_name = 0;
 
     client = ptls_new(ctx, 0);
     ptls_set_server_name(client, "test.example.com", 0);
@@ -2234,8 +2595,25 @@ static void test_ech_config_mismatch(void)
     ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_hs_prop);
     ok(ret == PTLS_ERROR_IN_PROGRESS);
 
+    if (hrr) {
+        consumed = cbuf.off;
+        ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
+        ok(ret == PTLS_ERROR_IN_PROGRESS);
+        ok(cbuf.off == consumed);
+        cbuf.off = 0;
+
+        /* ECH is rejected by HRR, therefore CH2 is an updated ClientHelloOuter that must not carry the true server name (RFC 9849
+         * Section 6.1.6) */
+        consumed = sbuf.off;
+        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
+        ok(ret == PTLS_ERROR_IN_PROGRESS);
+        ok(sbuf.off == consumed);
+        sbuf.off = 0;
+        ok(!buffer_contains(&cbuf, "test.example.com"));
+    }
+
     consumed = cbuf.off;
-    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
     ok(ret == 0);
     ok(cbuf.off == consumed);
     cbuf.off = 0;
@@ -2244,6 +2622,7 @@ static void test_ech_config_mismatch(void)
     ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
     ok(ret == PTLS_ALERT_ECH_REQUIRED);
     ok(sbuf.off == consumed);
+    ok(ech_rejected_cert_verified_against_public_name);
     ok(retry_configs.len == sizeof(ECH_CONFIG_LIST) - 1);
     ok(memcmp(retry_configs.base, ECH_CONFIG_LIST, retry_configs.len) == 0);
     sbuf.off = 0;
@@ -2266,6 +2645,7 @@ static void test_ech_config_mismatch(void)
     ptls_buffer_dispose(&sbuf);
     ptls_buffer_dispose(&decryptbuf);
     free(retry_configs.base);
+    ctx->verify_certificate = vc_orig;
 }
 
 /* Per RFC 9849 §6.1.5, if the HRR confirmed ECH acceptance, the ServerHello MUST also confirm it. Here we force HRR, let the
@@ -2501,7 +2881,7 @@ static void do_test_pre_shared_key(int mode)
     size_t consumed = cbuf.off;
     ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
     if (mode < 0) {
-        ok(ret == PTLS_ALERT_HANDSHAKE_FAILURE);
+        ok(ret == PTLS_ALERT_MISSING_EXTENSION);
         goto Exit;
     }
     ok(consumed <= cbuf.off);
@@ -3160,6 +3540,7 @@ static void test_all_handshakes_core(void)
     if (test_client_ech_configs.base != NULL)
         subtest("resumption-with-grease", test_grease_resumption);
     subtest("async-sign-certificate", test_async_sign_certificate);
+    subtest("async-sign-certificate-failure", test_async_sign_certificate_failure);
     subtest("enforce-retry-stateful", test_enforce_retry_stateful);
     subtest("pq-retry-stateful", test_pq_retry_stateful);
     if (!(ctx_peer->ech.server.create_opener != NULL && test_client_ech_configs.base != NULL)) {
@@ -3202,7 +3583,8 @@ static void test_all_handshakes(void)
             subtest("ech (server-only)", test_all_handshakes_core);
             test_client_ech_configs = ptls_iovec_init(ECH_CONFIG_LIST, sizeof(ECH_CONFIG_LIST) - 1);
         }
-        subtest("ech-config-mismatch", test_ech_config_mismatch);
+        subtest("ech-config-mismatch", test_ech_config_mismatch, 0);
+        subtest("ech-config-mismatch-hrr", test_ech_config_mismatch, 1);
         subtest("ech-hrr-accept-sh-reject", test_ech_hrr_accept_sh_reject);
         subtest("ech-null-configs-no-ech", test_ech_null_configs_no_ech);
         subtest("ech-short-payload", test_ech_short_payload);
@@ -3362,6 +3744,43 @@ static int test_legacy_ch_tls12_callback(ptls_on_client_hello_t *self, ptls_t *t
     legacy_params = malloc(sizeof(*legacy_params));
     *legacy_params = *params;
     return 0;
+}
+
+/**
+ * ClientHello offering TLS 1.3 with a legacy_version other than 0x0303 is not a TLS 1.3 ClientHello, and is therefore handed to the
+ * application for fallback.
+ */
+static void test_legacy_ch_tls13_legacy_version(void)
+{
+    ptls_on_client_hello_t on_client_hello = {test_legacy_ch_tls12_callback}, *orig = ctx->on_client_hello;
+    ptls_buffer_t cbuf, sbuf;
+    size_t consumed;
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+
+    ptls_t *client = ptls_new(ctx, 0);
+    ok(ptls_handshake(client, &cbuf, NULL, NULL, NULL) == PTLS_ERROR_IN_PROGRESS);
+    ptls_free(client);
+
+    /* rewrite legacy_version of ClientHello, which follows the record header and handshake header */
+    ok(cbuf.base[5] == PTLS_HANDSHAKE_TYPE_CLIENT_HELLO);
+    ok(cbuf.base[9] == 0x03 && cbuf.base[10] == 0x03);
+    cbuf.base[10] = 0x01;
+
+    ctx->on_client_hello = &on_client_hello;
+    ptls_t *server = ptls_new(ctx, 1);
+    consumed = cbuf.off;
+    ok(ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL) == PTLS_ALERT_PROTOCOL_VERSION);
+    ptls_free(server);
+    ctx->on_client_hello = orig;
+
+    ok(legacy_params != NULL && legacy_params->incompatible_version);
+    free(legacy_params);
+    legacy_params = NULL;
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
 }
 
 static void test_legacy_ch(void)
@@ -3599,19 +4018,27 @@ void test_picotls(void)
     subtest("tls-block8", test_tlsblock8);
     subtest("tls-block16", test_tlsblock16);
     subtest("ech", test_ech);
+    subtest("empty-certificate", test_empty_certificate);
+    subtest("record-overflow", test_record_overflow);
     subtest("fragmented-message", test_fragmented_message);
     subtest("hrr-cipher-suite-mismatch", test_hrr_cipher_suite_mismatch);
     subtest("hrr-resumption-cipher-suite-change:same-hash", test_hrr_resumption_cipher_suite_change,
             PTLS_CIPHER_SUITE_CHACHA20_POLY1305_SHA256);
     subtest("hrr-resumption-cipher-suite-change:different-hash", test_hrr_resumption_cipher_suite_change,
             PTLS_CIPHER_SUITE_AES_256_GCM_SHA384);
-    subtest("hrr-selected-group-matches-ch1-key-share", test_hrr_selected_group_matches_ch1_key_share);
+    subtest("hrr-selected-group-matches-ch1-key-share", test_hrr_invalid_selected_group, PTLS_GROUP_SECP256R1);
+    subtest("hrr-selected-group-ffff", test_hrr_invalid_selected_group, 0xffff);
+    subtest("hrr-without-change", test_hrr_without_change);
+    subtest("hrr-cookie-only", test_hrr_cookie_only);
+    subtest("hrr-large-cookie", test_hrr_large_cookie);
     subtest("hrr-unsolicited-extension", test_hrr_unsolicited_extension, 0);
     subtest("hrr-solicited-unknown-extension", test_hrr_unsolicited_extension, 1);
     subtest("plaintext-alert", test_plaintext_alert);
+    subtest("inner-plaintext-overflow", test_inner_plaintext_overflow);
     subtest("handshake", test_all_handshakes);
     subtest("quic", test_quic);
     subtest("legacy-ch", test_legacy_ch);
+    subtest("legacy-ch-tls13-legacy-version", test_legacy_ch_tls13_legacy_version);
     subtest("ptls_escape_json_unsafe_string", test_escape_json_unsafe_string);
     subtest("signature-algorithms-overflow", test_signature_algorithms_overflow);
 }
