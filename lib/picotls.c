@@ -1025,13 +1025,20 @@ uint64_t ptls_decode_quicint(const uint8_t **src, const uint8_t *end)
 
 static void log_secret(ptls_t *tls, const char *type, ptls_iovec_t secret)
 {
-    char hexbuf[PTLS_MAX_DIGEST_SIZE * 2 + 1];
+    char smallbuf[PTLS_MAX_DIGEST_SIZE * 2 + 1], *hexbuf = smallbuf;
+
+    /* the values being logged are secrets of the key schedule, except for ECH_CONFIG which can be longer */
+    if (secret.len * 2 + 1 > sizeof(smallbuf) && (hexbuf = malloc(secret.len * 2 + 1)) == NULL)
+        return;
 
     PTLS_PROBE(NEW_SECRET, tls, type, ptls_hexdump(hexbuf, secret.base, secret.len));
     PTLS_LOG_CONN(new_secret, tls, { PTLS_LOG_ELEMENT_SAFESTR(label, type); });
 
     if (tls->ctx->log_event != NULL)
         tls->ctx->log_event->cb(tls->ctx->log_event, tls, type, "%s", ptls_hexdump(hexbuf, secret.base, secret.len));
+
+    if (hexbuf != smallbuf)
+        free(hexbuf);
 }
 
 /**
@@ -1191,26 +1198,29 @@ Exit:
     return ret;
 }
 
-static int client_setup_ech(struct st_ptls_ech_t *ech, struct st_decoded_ech_config_t *decoded,
-                            void (*random_bytes)(void *, size_t))
+static int client_setup_ech(ptls_t *tls, struct st_decoded_ech_config_t *decoded)
 {
+    struct st_ptls_ech_t *ech = &tls->ech;
     ptls_buffer_t infobuf;
-    uint8_t infobuf_smallbuf[256];
+    uint8_t infobuf_smallbuf[256], shared_secret[PTLS_MAX_DIGEST_SIZE];
     int ret;
 
     /* setup `enc` and `aead` by running HPKE */
     ptls_buffer_init(&infobuf, infobuf_smallbuf, sizeof(infobuf_smallbuf));
     ptls_buffer_pushv(&infobuf, ech_info_prefix, sizeof(ech_info_prefix));
     ptls_buffer_pushv(&infobuf, decoded->bytes.base, decoded->bytes.len);
-    if ((ret = ptls_hpke_setup_base_s(decoded->kem, decoded->cipher, &ech->client.enc, &ech->aead, decoded->public_key,
-                                      ptls_iovec_init(infobuf.base, infobuf.off))) != 0)
+    if ((ret = ptls_hpke__setup_base_s(decoded->kem, decoded->cipher, &ech->client.enc, &ech->aead, decoded->public_key,
+                                       ptls_iovec_init(infobuf.base, infobuf.off), shared_secret)) != 0)
         goto Exit;
+    /* RFC 9850 Section 2.3; the labels use the random of ClientHelloOuter, which is `tls->client_random` */
+    log_secret(tls, "ECH_SECRET", ptls_iovec_init(shared_secret, decoded->kem->hash->digest_size));
+    log_secret(tls, "ECH_CONFIG", decoded->bytes);
 
     /* setup the rest */
     ech->config_id = decoded->id;
     ech->kem = decoded->kem;
     ech->cipher = decoded->cipher;
-    random_bytes(ech->inner_client_random, PTLS_HELLO_RANDOM_SIZE);
+    tls->ctx->random_bytes(ech->inner_client_random, PTLS_HELLO_RANDOM_SIZE);
     ech->client.max_name_length = decoded->max_name_length;
     if ((ech->client.public_name = duplicate_as_str(decoded->public_name.base, decoded->public_name.len)) == NULL) {
         ret = PTLS_ERROR_NO_MEMORY;
@@ -1221,6 +1231,7 @@ Exit:
     if (ret != 0)
         clear_ech(ech, 0);
     ptls_buffer_dispose(&infobuf);
+    ptls_clear_memory(shared_secret, sizeof(shared_secret));
     return ret;
 }
 
@@ -2511,7 +2522,7 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
                 struct st_decoded_ech_config_t decoded;
                 client_decode_ech_config_list(tls->ctx, &decoded, properties->client.ech.configs);
                 if (decoded.kem != NULL && decoded.cipher != NULL) {
-                    if ((ret = client_setup_ech(&tls->ech, &decoded, tls->ctx->random_bytes)) != 0)
+                    if ((ret = client_setup_ech(tls, &decoded)) != 0)
                         goto Exit;
                 }
             } else if (properties->client.ech.configs.base != NULL) {

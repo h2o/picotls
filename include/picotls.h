@@ -2016,6 +2016,12 @@ int ptls_load_certificates(ptls_context_t *ctx, char const *cert_pem_file);
 int ptls_hpke_setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, ptls_iovec_t *pk_s, ptls_aead_context_t **ctx,
                            ptls_iovec_t pk_r, ptls_iovec_t info);
 /**
+ * Same as `ptls_hpke_setup_base_s`, except that the KEM shared secret (`kem->hash->digest_size` bytes) is also written to
+ * `shared_secret`, unless it is NULL.
+ */
+int ptls_hpke__setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, ptls_iovec_t *pk_s, ptls_aead_context_t **ctx,
+                            ptls_iovec_t pk_r, ptls_iovec_t info, void *shared_secret);
+/**
  * SetupBaseR function of RFC 9180. Given `kem`, `algo`, `info`, receiver's private key (`keyex`), and the esnder's public key,
  * returns the AEAD context to be used for decrypting data.
  */
