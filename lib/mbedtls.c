@@ -305,7 +305,11 @@ static void aead_encrypt_v(struct st_ptls_aead_context_t *_ctx, void *output, pt
     struct ptls_mbedtls_aead_context_t *ctx = (struct ptls_mbedtls_aead_context_t *)_ctx;
     psa_aead_operation_t op = psa_aead_operation_init();
     uint8_t *dst = output, iv[PTLS_MAX_IV_SIZE], tag[PSA_AEAD_TAG_MAX_SIZE];
-    size_t outlen, taglen;
+    size_t outlen, taglen, outsize = ctx->super.algo->tag_size;
+
+    /* the output buffer holds the ciphertext and the tag; PSA (mbedTLS >= 3.6) may allocate a copy of the given size */
+    for (size_t i = 0; i < incnt; i++)
+        outsize += input[i].len;
 
     /* setup op */
     CALL_WITH_CHECK(psa_aead_encrypt_setup, &op, ctx->key, ctx->alg);
@@ -315,10 +319,10 @@ static void aead_encrypt_v(struct st_ptls_aead_context_t *_ctx, void *output, pt
 
     /* encrypt */
     for (size_t i = 0; i < incnt; i++) {
-        CALL_WITH_CHECK(psa_aead_update, &op, input[i].base, input[i].len, dst, SIZE_MAX, &outlen);
+        CALL_WITH_CHECK(psa_aead_update, &op, input[i].base, input[i].len, dst, outsize - (dst - (uint8_t *)output), &outlen);
         dst += outlen;
     }
-    CALL_WITH_CHECK(psa_aead_finish, &op, dst, SIZE_MAX, &outlen, tag, sizeof(tag), &taglen);
+    CALL_WITH_CHECK(psa_aead_finish, &op, dst, outsize - (dst - (uint8_t *)output), &outlen, tag, sizeof(tag), &taglen);
     dst += outlen;
     memcpy(dst, tag, taglen);
 
@@ -333,10 +337,14 @@ static size_t aead_decrypt(struct st_ptls_aead_context_t *_ctx, void *output, co
     uint8_t iv[PTLS_MAX_IV_SIZE];
     size_t outlen;
 
+    if (inlen < ctx->super.algo->tag_size)
+        return SIZE_MAX;
+
     ptls_aead__build_iv(ctx->super.algo, iv, ctx->static_iv, seq);
 
-    psa_status_t ret =
-        psa_aead_decrypt(ctx->key, ctx->alg, iv, ctx->super.algo->iv_size, aad, aadlen, input, inlen, output, inlen, &outlen);
+    /* the output buffer holds only the plaintext; PSA (mbedTLS >= 3.6) may write back the entire given size */
+    psa_status_t ret = psa_aead_decrypt(ctx->key, ctx->alg, iv, ctx->super.algo->iv_size, aad, aadlen, input, inlen, output,
+                                        inlen - ctx->super.algo->tag_size, &outlen);
     switch (ret) {
     case PSA_SUCCESS:
         break;
