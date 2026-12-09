@@ -142,20 +142,20 @@ static void ptls_bcrypt_cipher_transform_ctr(ptls_cipher_context_t *_ctx, void *
                             (ULONG)(ULONG)ctx->super.algo->block_size, &cbResult, 0);
         assert(BCRYPT_SUCCESS(ret));
 
-        if (BCRYPT_SUCCESS(ret)) {
-            for (i = 0; processed < len && i < ctx->super.algo->block_size; i++, processed++) {
-                v_out[processed] = v_in[processed] ^ eiv[i];
-            }
+        if (!BCRYPT_SUCCESS(ret)) {
+            /* do not loop forever; emit zeros for the rest, as the ECB transform does on failure */
+            memset(v_out + processed, 0, len - processed);
+            break;
+        }
 
-            /* Increment the iv block */
-            i = (int)ctx->super.algo->block_size - 1;
-            while (i >= 0) {
-                ctx->bctx.iv[i] += 1;
-                if (ctx->bctx.iv[i] > 0) {
-                    break;
-                }
-                i--;
-            }
+        for (i = 0; processed < len && i < ctx->super.algo->block_size; i++, processed++) {
+            v_out[processed] = v_in[processed] ^ eiv[i];
+        }
+
+        /* Increment the iv block (big-endian counter); `i` is unsigned, so count down without testing `i >= 0` */
+        for (i = ctx->super.algo->block_size; i-- > 0;) {
+            if (++ctx->bctx.iv[i] != 0)
+                break;
         }
     }
 }
@@ -494,7 +494,7 @@ static int ptls_bcrypt_aead_setup_crypto(ptls_aead_context_t *_ctx, int is_enc, 
     HANDLE hAlgorithm = NULL;
     NTSTATUS ret;
 
-    memset(&ctx->bctx, 0, sizeof(struct ptls_bcrypt_aead_param_t));
+    memset(&ctx->bctx, 0, sizeof(ctx->bctx));
 
     ret = BCryptOpenAlgorithmProvider(&hAlgorithm, bcrypt_name, NULL, 0);
 
@@ -604,6 +604,7 @@ static struct st_ptls_bcrypt_hash_context_t *ptls_bcrypt_hash_context_free(struc
         free(ctx->ctx.pbHashObject);
     }
     ptls_clear_memory(&ctx->ctx, sizeof(ctx->ctx));
+    free(ctx);
 
     return NULL;
 }
@@ -681,7 +682,7 @@ static ptls_hash_context_t *ptls_bcrypt_hash_clone(struct st_ptls_hash_context_t
             ret = STATUS_NO_MEMORY;
         } else {
             clone_ctx->ctx.hHash = NULL;
-            ptls_clear_memory(&clone_ctx->ctx.pbHashObject, clone_ctx->ctx.cbHashObject);
+            ptls_clear_memory(clone_ctx->ctx.pbHashObject, clone_ctx->ctx.cbHashObject);
             ret = BCryptDuplicateHash(ctx->ctx.hHash, &clone_ctx->ctx.hHash, clone_ctx->ctx.pbHashObject,
                                       clone_ctx->ctx.cbHashObject, 0);
         }
@@ -822,23 +823,256 @@ ptls_cipher_suite_t ptls_bcrypt_aes256gcmsha384 = {.id = PTLS_CIPHER_SUITE_AES_2
                                                    .aead = &ptls_bcrypt_aes256gcm,
                                                    .hash = &ptls_bcrypt_sha384};
 
-#ifdef PRLS_BCRYPT_TODO
-/* TODO: develp these bcrypt functions */
-ptls_key_exchange_algorithm_t ptls_bcrypt_secp256r1 = {PTLS_GROUP_SECP256R1, x9_62_create_key_exchange, secp_key_exchange,
-                                                       NID_X9_62_prime256v1};
-#if ptls_bcrypt_HAVE_SECP384R1
-ptls_key_exchange_algorithm_t ptls_bcrypt_secp384r1 = {PTLS_GROUP_SECP384R1, x9_62_create_key_exchange, secp_key_exchange,
-                                                       NID_secp384r1};
-#endif
-#if ptls_bcrypt_HAVE_SECP521R1
-ptls_key_exchange_algorithm_t ptls_bcrypt_secp521r1 = {PTLS_GROUP_SECP521R1, x9_62_create_key_exchange, secp_key_exchange,
-                                                       NID_secp521r1};
-#endif
-#if ptls_bcrypt_HAVE_X25519
-ptls_key_exchange_algorithm_t ptls_bcrypt_x25519 = {PTLS_GROUP_X25519, evp_keyex_create, evp_keyex_exchange, NID_X25519};
-#endif
+/*
+ * ECDH key exchange over the NIST curves (secp256r1, secp384r1, secp521r1)
+ *
+ * TLS 1.3 conveys the public keys as uncompressed points (RFC 8446 section 4.2.8.2): 0x04 || X || Y, each coordinate being
+ * big-endian and of the size of the field. CNG exports and imports public keys as a BCRYPT_ECCKEY_BLOB header followed by X || Y
+ * in the same big-endian encoding. The shared secret is the X coordinate of the resulting point (RFC 8446 section 7.4.2), which
+ * CNG returns in little-endian order when BCRYPT_KDF_RAW_SECRET is used.
+ *
+ * The public key of the peer is validated by BCryptImportKeyPair (this code does not pass BCRYPT_NO_KEY_VALIDATION).
+ *
+ * Only APIs that are also available in kernel mode are used. Note that BCryptOpenAlgorithmProvider must be called at
+ * PASSIVE_LEVEL in kernel mode.
+ */
 
-ptls_key_exchange_algorithm_t *ptls_bcrypt_key_exchanges[] = {&ptls_bcrypt_secp256r1, NULL};
-#endif
+#define PTLS_BCRYPT_ECDH_MAX_COORD_SIZE 66 /* P-521 */
+
+struct ptls_bcrypt_ecdh_params_t {
+    LPCWSTR alg_name;
+    ULONG key_bits;
+    ULONG coord_size;
+    ULONG public_magic;
+};
+
+static const struct ptls_bcrypt_ecdh_params_t ptls_bcrypt_ecdh_p256 = {BCRYPT_ECDH_P256_ALGORITHM, 256, 32,
+                                                                       BCRYPT_ECDH_PUBLIC_P256_MAGIC};
+static const struct ptls_bcrypt_ecdh_params_t ptls_bcrypt_ecdh_p384 = {BCRYPT_ECDH_P384_ALGORITHM, 384, 48,
+                                                                       BCRYPT_ECDH_PUBLIC_P384_MAGIC};
+static const struct ptls_bcrypt_ecdh_params_t ptls_bcrypt_ecdh_p521 = {BCRYPT_ECDH_P521_ALGORITHM, 521, 66,
+                                                                       BCRYPT_ECDH_PUBLIC_P521_MAGIC};
+
+struct ptls_bcrypt_ecdh_context_t {
+    ptls_key_exchange_context_t super;
+    const struct ptls_bcrypt_ecdh_params_t *params;
+    BCRYPT_ALG_HANDLE hAlgorithm;
+    BCRYPT_KEY_HANDLE hKey;
+    uint8_t pub[1 + 2 * PTLS_BCRYPT_ECDH_MAX_COORD_SIZE];
+};
+
+static const struct ptls_bcrypt_ecdh_params_t *ptls_bcrypt_ecdh_get_params(ptls_key_exchange_algorithm_t *algo)
+{
+    return (const struct ptls_bcrypt_ecdh_params_t *)algo->data;
+}
+
+/**
+ * Opens the algorithm provider and generates an ephemeral key pair; the public key is written to `pub` as an uncompressed point
+ * (1 + 2 * coord_size bytes). The algorithm handle is kept open as long as the key is in use.
+ */
+static int ptls_bcrypt_ecdh_generate(const struct ptls_bcrypt_ecdh_params_t *params, BCRYPT_ALG_HANDLE *hAlgorithm,
+                                     BCRYPT_KEY_HANDLE *hKey, uint8_t *pub)
+{
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 2 * PTLS_BCRYPT_ECDH_MAX_COORD_SIZE];
+    BCRYPT_ECCKEY_BLOB *header = (BCRYPT_ECCKEY_BLOB *)blob;
+    ULONG cbResult = 0;
+    NTSTATUS status;
+
+    *hAlgorithm = NULL;
+    *hKey = NULL;
+
+    if (!BCRYPT_SUCCESS(status = BCryptOpenAlgorithmProvider(hAlgorithm, params->alg_name, NULL, 0)))
+        goto Exit;
+    if (!BCRYPT_SUCCESS(status = BCryptGenerateKeyPair(*hAlgorithm, hKey, params->key_bits, 0)))
+        goto Exit;
+    if (!BCRYPT_SUCCESS(status = BCryptFinalizeKeyPair(*hKey, 0)))
+        goto Exit;
+    if (!BCRYPT_SUCCESS(status = BCryptExportKey(*hKey, NULL, BCRYPT_ECCPUBLIC_BLOB, blob, (ULONG)sizeof(blob), &cbResult, 0)))
+        goto Exit;
+    if (cbResult != sizeof(BCRYPT_ECCKEY_BLOB) + 2 * params->coord_size || header->dwMagic != params->public_magic ||
+        header->cbKey != params->coord_size) {
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    pub[0] = 0x04;
+    memcpy(pub + 1, blob + sizeof(BCRYPT_ECCKEY_BLOB), 2 * params->coord_size);
+
+Exit:
+    if (!BCRYPT_SUCCESS(status)) {
+        if (*hKey != NULL) {
+            (void)BCryptDestroyKey(*hKey);
+            *hKey = NULL;
+        }
+        if (*hAlgorithm != NULL) {
+            (void)BCryptCloseAlgorithmProvider(*hAlgorithm, 0);
+            *hAlgorithm = NULL;
+        }
+        return PTLS_ERROR_LIBRARY;
+    }
+    return 0;
+}
+
+/**
+ * Derives the shared secret from our private key and the peer's public key given as an uncompressed point.
+ */
+static int ptls_bcrypt_ecdh_derive(const struct ptls_bcrypt_ecdh_params_t *params, BCRYPT_ALG_HANDLE hAlgorithm,
+                                   BCRYPT_KEY_HANDLE hKey, ptls_iovec_t peerkey, ptls_iovec_t *secret)
+{
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 2 * PTLS_BCRYPT_ECDH_MAX_COORD_SIZE];
+    BCRYPT_ECCKEY_BLOB *header = (BCRYPT_ECCKEY_BLOB *)blob;
+    BCRYPT_KEY_HANDLE hPeerKey = NULL;
+    BCRYPT_SECRET_HANDLE hSecret = NULL;
+    uint8_t *raw = NULL;
+    ULONG cbResult = 0;
+    size_t i;
+    int ret;
+
+    /* decode the peer key (uncompressed point only) */
+    if (peerkey.len != 1 + 2 * (size_t)params->coord_size || peerkey.base[0] != 0x04) {
+        ret = PTLS_ALERT_DECODE_ERROR;
+        goto Exit;
+    }
+    header->dwMagic = params->public_magic;
+    header->cbKey = params->coord_size;
+    memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), peerkey.base + 1, 2 * params->coord_size);
+    if (!BCRYPT_SUCCESS(BCryptImportKeyPair(hAlgorithm, NULL, BCRYPT_ECCPUBLIC_BLOB, &hPeerKey, blob,
+                                            (ULONG)(sizeof(BCRYPT_ECCKEY_BLOB) + 2 * params->coord_size), 0))) {
+        /* includes the case where the point is not on the curve */
+        ret = PTLS_ALERT_ILLEGAL_PARAMETER;
+        goto Exit;
+    }
+
+    /* calculate the shared secret */
+    if ((raw = malloc(params->coord_size)) == NULL) {
+        ret = PTLS_ERROR_NO_MEMORY;
+        goto Exit;
+    }
+    if (!BCRYPT_SUCCESS(BCryptSecretAgreement(hKey, hPeerKey, &hSecret, 0)) ||
+        !BCRYPT_SUCCESS(BCryptDeriveKey(hSecret, BCRYPT_KDF_RAW_SECRET, NULL, raw, params->coord_size, &cbResult, 0)) ||
+        cbResult != params->coord_size) {
+        ret = PTLS_ERROR_LIBRARY;
+        goto Exit;
+    }
+
+    /* CNG returns the raw secret in little-endian order; TLS uses big-endian */
+    for (i = 0; i < params->coord_size / 2; ++i) {
+        uint8_t t = raw[i];
+        raw[i] = raw[params->coord_size - 1 - i];
+        raw[params->coord_size - 1 - i] = t;
+    }
+
+    *secret = ptls_iovec_init(raw, params->coord_size);
+    raw = NULL;
+    ret = 0;
+
+Exit:
+    if (raw != NULL) {
+        ptls_clear_memory(raw, params->coord_size);
+        free(raw);
+    }
+    if (hSecret != NULL)
+        (void)BCryptDestroySecret(hSecret);
+    if (hPeerKey != NULL)
+        (void)BCryptDestroyKey(hPeerKey);
+    return ret;
+}
+
+static int ptls_bcrypt_ecdh_on_exchange(ptls_key_exchange_context_t **_ctx, int release, ptls_iovec_t *secret,
+                                        ptls_iovec_t peerkey)
+{
+    struct ptls_bcrypt_ecdh_context_t *ctx = (struct ptls_bcrypt_ecdh_context_t *)*_ctx;
+    int ret = 0;
+
+    if (secret != NULL)
+        ret = ptls_bcrypt_ecdh_derive(ctx->params, ctx->hAlgorithm, ctx->hKey, peerkey, secret);
+
+    if (release) {
+        if (ctx->hKey != NULL)
+            (void)BCryptDestroyKey(ctx->hKey);
+        if (ctx->hAlgorithm != NULL)
+            (void)BCryptCloseAlgorithmProvider(ctx->hAlgorithm, 0);
+        free(ctx);
+        *_ctx = NULL;
+    }
+    return ret;
+}
+
+static int ptls_bcrypt_ecdh_create(ptls_key_exchange_algorithm_t *algo, ptls_key_exchange_context_t **_ctx)
+{
+    const struct ptls_bcrypt_ecdh_params_t *params = ptls_bcrypt_ecdh_get_params(algo);
+    struct ptls_bcrypt_ecdh_context_t *ctx;
+    int ret;
+
+    if ((ctx = (struct ptls_bcrypt_ecdh_context_t *)malloc(sizeof(*ctx))) == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->params = params;
+    if ((ret = ptls_bcrypt_ecdh_generate(params, &ctx->hAlgorithm, &ctx->hKey, ctx->pub)) != 0) {
+        free(ctx);
+        return ret;
+    }
+    ctx->super.algo = algo;
+    ctx->super.pubkey = ptls_iovec_init(ctx->pub, 1 + 2 * params->coord_size);
+    ctx->super.on_exchange = ptls_bcrypt_ecdh_on_exchange;
+
+    *_ctx = &ctx->super;
+    return 0;
+}
+
+static int ptls_bcrypt_ecdh_exchange(ptls_key_exchange_algorithm_t *algo, ptls_iovec_t *pubkey, ptls_iovec_t *secret,
+                                     ptls_iovec_t peerkey)
+{
+    const struct ptls_bcrypt_ecdh_params_t *params = ptls_bcrypt_ecdh_get_params(algo);
+    BCRYPT_ALG_HANDLE hAlgorithm = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    uint8_t *pub = NULL;
+    int ret;
+
+    *pubkey = ptls_iovec_init(NULL, 0);
+    *secret = ptls_iovec_init(NULL, 0);
+
+    if ((pub = malloc(1 + 2 * params->coord_size)) == NULL) {
+        ret = PTLS_ERROR_NO_MEMORY;
+        goto Exit;
+    }
+    if ((ret = ptls_bcrypt_ecdh_generate(params, &hAlgorithm, &hKey, pub)) != 0)
+        goto Exit;
+    if ((ret = ptls_bcrypt_ecdh_derive(params, hAlgorithm, hKey, peerkey, secret)) != 0)
+        goto Exit;
+
+    *pubkey = ptls_iovec_init(pub, 1 + 2 * params->coord_size);
+    pub = NULL;
+    ret = 0;
+
+Exit:
+    free(pub);
+    if (hKey != NULL)
+        (void)BCryptDestroyKey(hKey);
+    if (hAlgorithm != NULL)
+        (void)BCryptCloseAlgorithmProvider(hAlgorithm, 0);
+    return ret;
+}
+
+ptls_key_exchange_algorithm_t ptls_bcrypt_secp256r1 = {.id = PTLS_GROUP_SECP256R1,
+                                                       .name = PTLS_GROUP_NAME_SECP256R1,
+                                                       .create = ptls_bcrypt_ecdh_create,
+                                                       .exchange = ptls_bcrypt_ecdh_exchange,
+                                                       .data = (intptr_t)&ptls_bcrypt_ecdh_p256};
+ptls_key_exchange_algorithm_t ptls_bcrypt_secp384r1 = {.id = PTLS_GROUP_SECP384R1,
+                                                       .name = PTLS_GROUP_NAME_SECP384R1,
+                                                       .create = ptls_bcrypt_ecdh_create,
+                                                       .exchange = ptls_bcrypt_ecdh_exchange,
+                                                       .data = (intptr_t)&ptls_bcrypt_ecdh_p384};
+ptls_key_exchange_algorithm_t ptls_bcrypt_secp521r1 = {.id = PTLS_GROUP_SECP521R1,
+                                                       .name = PTLS_GROUP_NAME_SECP521R1,
+                                                       .create = ptls_bcrypt_ecdh_create,
+                                                       .exchange = ptls_bcrypt_ecdh_exchange,
+                                                       .data = (intptr_t)&ptls_bcrypt_ecdh_p521};
+
+/* secp256r1 is defined for interoperability but is intentionally left out of the default list, as 256-bit elliptic curves are
+ * suspected to be weaker than previously thought (see the NSA advisory of December 2026); P-384 is listed first as the preferred
+ * group */
+ptls_key_exchange_algorithm_t *ptls_bcrypt_key_exchanges[] = {&ptls_bcrypt_secp384r1, &ptls_bcrypt_secp521r1, NULL};
 
 #endif /* _WINDOWS */

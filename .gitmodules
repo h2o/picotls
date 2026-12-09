@@ -1,3 +1,6 @@
 [submodule "deps/picotest"]
 	path = deps/picotest
 	url = https://github.com/h2o/picotest.git
+[submodule "deps/mlkem-native"]
+	path = deps/mlkem-native
+	url = https://github.com/pq-code-package/mlkem-native.git

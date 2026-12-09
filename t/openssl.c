@@ -146,6 +146,10 @@ static void test_key_exchanges(void)
 
 #if PTLS_OPENSSL_HAVE_X25519MLKEM768
     subtest("X25519MLKEM768", test_key_exchange, &ptls_openssl_x25519mlkem768, &ptls_openssl_x25519mlkem768);
+#if PTLS_MINICRYPTO_HAVE_X25519MLKEM768
+    subtest("X25519MLKEM768-to-minicrypto", test_key_exchange, &ptls_openssl_x25519mlkem768, &ptls_minicrypto_x25519mlkem768);
+    subtest("X25519MLKEM768-from-minicrypto", test_key_exchange, &ptls_minicrypto_x25519mlkem768, &ptls_openssl_x25519mlkem768);
+#endif
 #endif
 #if PTLS_OPENSSL_HAVE_MLKEM
     subtest("MLKEM512", test_key_exchange, &ptls_openssl_mlkem512, &ptls_openssl_mlkem512);
@@ -395,6 +399,30 @@ static void test_store_chain(void)
     X509_STORE_free(store);
 }
 
+static void test_raw_pubkey_verify_empty(void)
+{
+    BIO *bio = BIO_new_mem_buf(RSA_PRIVATE_KEY, (int)strlen(RSA_PRIVATE_KEY));
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    assert(pkey != NULL);
+    BIO_free(bio);
+
+    ptls_openssl_raw_pubkey_verify_certificate_t vc;
+    ptls_openssl_raw_pubkey_init_verify_certificate(&vc, pkey);
+    EVP_PKEY_free(pkey);
+
+    /* an empty client Certificate is passed to the verifier; it must be rejected rather than trigger an assertion failure */
+    ptls_t *tls = ptls_new(ctx, 1);
+    int (*verify_sign)(void *, uint16_t, ptls_iovec_t, ptls_iovec_t) = NULL;
+    void *verify_data = NULL;
+    int ret = vc.super.cb(&vc.super, tls, NULL, &verify_sign, &verify_data, NULL, 0);
+    ok(ret == PTLS_ALERT_CERTIFICATE_REQUIRED);
+    ok(verify_sign == NULL);
+    ok(verify_data == NULL);
+
+    ptls_free(tls);
+    ptls_openssl_raw_pubkey_dispose_verify_certificate(&vc);
+}
+
 static int verify_cert_cb(int ok, X509_STORE_CTX *ctx)
 {
     /* ignore certificate verification errors */
@@ -406,9 +434,38 @@ DEFINE_FFX_AES128_ALGORITHMS(openssl);
 DEFINE_FFX_CHACHA20_ALGORITHMS(openssl);
 #endif
 
+static int load_hpke_private_key(ptls_key_exchange_context_t **ctx, ptls_hpke_kem_t *kem, ptls_iovec_t sk)
+{
+    /* The raw private key is turned into a PKCS #8 PrivateKeyInfo that d2i_AutoPrivateKey can load, by prepending the DER
+     * encoding of what precedes the key: the version, the algorithm identifier (OIDs of X25519 or of EC with P-256), and the
+     * headers of the key itself. This lets both curves be loaded the same way; for X25519, EVP_PKEY_new_raw_private_key cannot be
+     * used instead, as it is unavailable in OpenSSL 1.1.0. */
+    static const uint8_t x25519_prefix[] = {0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+                                            0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20},
+                         p256_prefix[] = {0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48,
+                                          0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+                                          0x01, 0x07, 0x04, 0x27, 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20};
+    ptls_iovec_t prefix = kem->id == PTLS_HPKE_KEM_X25519_SHA256 ? ptls_iovec_init(x25519_prefix, sizeof(x25519_prefix))
+                                                                 : ptls_iovec_init(p256_prefix, sizeof(p256_prefix));
+    uint8_t der[sizeof(p256_prefix) + 32];
+    const uint8_t *src = der;
+    EVP_PKEY *pkey;
+    int ret;
+
+    assert(kem->id == PTLS_HPKE_KEM_X25519_SHA256 || kem->id == PTLS_HPKE_KEM_P256_SHA256);
+    assert(sk.len == 32);
+    memcpy(der, prefix.base, prefix.len);
+    memcpy(der + prefix.len, sk.base, sk.len);
+    if ((pkey = d2i_AutoPrivateKey(NULL, &src, (long)(prefix.len + sk.len))) == NULL)
+        return PTLS_ERROR_LIBRARY;
+    ret = ptls_openssl_create_key_exchange(ctx, pkey);
+    EVP_PKEY_free(pkey);
+    return ret;
+}
+
 static void test_all_hpke(void)
 {
-    test_hpke(ptls_openssl_hpke_kems, ptls_openssl_hpke_cipher_suites);
+    test_hpke(ptls_openssl_hpke_kems, ptls_openssl_hpke_cipher_suites, load_hpke_private_key);
 }
 
 static ptls_aead_context_t *create_ech_opener(ptls_ech_create_opener_t *self, ptls_hpke_kem_t **kem,
@@ -662,6 +719,7 @@ int main(int argc, char **argv)
     subtest("ed25519-sign", test_ed25519_sign);
     subtest("cert-verify", test_cert_verify);
     subtest("store-chain", test_store_chain);
+    subtest("raw-pubkey-verify-empty", test_raw_pubkey_verify_empty);
     subtest("picotls", test_picotls);
 
     ctx = ctx_peer = &openssl_ctx_sha256only;

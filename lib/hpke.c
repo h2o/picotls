@@ -227,6 +227,12 @@ Exit:
 int ptls_hpke_setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, ptls_iovec_t *pk_s, ptls_aead_context_t **ctx,
                            ptls_iovec_t pk_r, ptls_iovec_t info)
 {
+    return ptls_hpke__setup_base_s(kem, cipher, pk_s, ctx, pk_r, info, NULL);
+}
+
+int ptls_hpke__setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, ptls_iovec_t *pk_s, ptls_aead_context_t **ctx,
+                            ptls_iovec_t pk_r, ptls_iovec_t info, void *shared_secret)
+{
     uint8_t secret[PTLS_MAX_DIGEST_SIZE];
     int ret;
 
@@ -234,6 +240,8 @@ int ptls_hpke_setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *ciphe
 
     if ((ret = dh_encap(kem, secret, pk_s, pk_r)) != 0)
         goto Exit;
+    if (shared_secret != NULL)
+        memcpy(shared_secret, secret, kem->hash->digest_size);
 
     if ((ret = key_schedule(kem, cipher, ctx, 1, secret, info)) != 0)
         goto Exit;

@@ -1795,6 +1795,9 @@ ptls_log_conn_state_t *ptls_get_log_state(ptls_t *tls);
  * both input and output. As an input, the arguments takes the size of the data available as input. Upon return the value is updated
  * to the number of bytes consumed by the handshake. In case the returned value is PTLS_ERROR_IN_PROGRESS there is a guarantee that
  * all the input are consumed (i.e. the value of inlen does not change).
+ * When `args` is used, the same properties must be supplied to every call until the handshake completes, as they are referred to
+ * and updated as the handshake proceeds (e.g., the protocol selected by the server is checked against
+ * `client.negotiated_protocols`).
  */
 int ptls_handshake(ptls_t *tls, ptls_buffer_t *sendbuf, const void *input, size_t *inlen, ptls_handshake_properties_t *args);
 /**
@@ -1956,7 +1959,8 @@ size_t ptls_get_read_epoch(ptls_t *tls);
  * @param in_epoch       epoch of the input
  * @param input          input bytes (must be NULL when starting the handshake on the client side)
  * @param inlen          length of the input
- * @param properties     properties specific to the running handshake
+ * @param properties     properties specific to the running handshake; as is the case with `ptls_handshake`, the same properties
+ *                       must be supplied to every call until the handshake completes
  * @return same as `ptls_handshake`
  */
 int ptls_handle_message(ptls_t *tls, ptls_buffer_t *sendbuf, size_t epoch_offsets[5], size_t in_epoch, const void *input,
@@ -2011,6 +2015,12 @@ int ptls_load_certificates(ptls_context_t *ctx, char const *cert_pem_file);
  */
 int ptls_hpke_setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, ptls_iovec_t *pk_s, ptls_aead_context_t **ctx,
                            ptls_iovec_t pk_r, ptls_iovec_t info);
+/**
+ * Same as `ptls_hpke_setup_base_s`, except that the KEM shared secret (`kem->hash->digest_size` bytes) is also written to
+ * `shared_secret`, unless it is NULL.
+ */
+int ptls_hpke__setup_base_s(ptls_hpke_kem_t *kem, ptls_hpke_cipher_suite_t *cipher, ptls_iovec_t *pk_s, ptls_aead_context_t **ctx,
+                            ptls_iovec_t pk_r, ptls_iovec_t info, void *shared_secret);
 /**
  * SetupBaseR function of RFC 9180. Given `kem`, `algo`, `info`, receiver's private key (`keyex`), and the esnder's public key,
  * returns the AEAD context to be used for decrypting data.

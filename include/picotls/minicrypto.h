@@ -43,6 +43,9 @@ int ptls_minicrypto_init_secp256r1sha256_sign_certificate(ptls_minicrypto_secp25
                                                           ptls_iovec_t key);
 
 extern ptls_key_exchange_algorithm_t ptls_minicrypto_secp256r1, ptls_minicrypto_x25519;
+#if defined(PTLS_MINICRYPTO_HAVE_X25519MLKEM768) && PTLS_MINICRYPTO_HAVE_X25519MLKEM768
+extern ptls_key_exchange_algorithm_t ptls_minicrypto_x25519mlkem768;
+#endif
 extern ptls_key_exchange_algorithm_t *ptls_minicrypto_key_exchanges[];
 extern ptls_cipher_algorithm_t ptls_minicrypto_aes128ecb, ptls_minicrypto_aes256ecb, ptls_minicrypto_aes128ctr,
     ptls_minicrypto_aes256ctr, ptls_minicrypto_chacha20;
