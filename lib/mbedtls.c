@@ -337,10 +337,14 @@ static size_t aead_decrypt(struct st_ptls_aead_context_t *_ctx, void *output, co
     uint8_t iv[PTLS_MAX_IV_SIZE];
     size_t outlen;
 
+    if (inlen < ctx->super.algo->tag_size)
+        return SIZE_MAX;
+
     ptls_aead__build_iv(ctx->super.algo, iv, ctx->static_iv, seq);
 
-    psa_status_t ret =
-        psa_aead_decrypt(ctx->key, ctx->alg, iv, ctx->super.algo->iv_size, aad, aadlen, input, inlen, output, inlen, &outlen);
+    /* the output buffer holds only the plaintext; PSA (mbedTLS >= 3.6) may write back the entire given size */
+    psa_status_t ret = psa_aead_decrypt(ctx->key, ctx->alg, iv, ctx->super.algo->iv_size, aad, aadlen, input, inlen, output,
+                                        inlen - ctx->super.algo->tag_size, &outlen);
     switch (ret) {
     case PSA_SUCCESS:
         break;
