@@ -2202,12 +2202,30 @@ static void test_async_sign_certificate_failure(void)
     ok(ret == PTLS_ERROR_ASYNC_OPERATION);
     ok(consumed == cbuf.off);
 
-    /* complete the signature; sending NewSessionTicket fails, upon which the partial flight is discarded and an alert is sent */
+    /* the client processes the messages sent so far */
+    cbuf.off = 0;
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    ok(consumed == sbuf.off);
+
+    /* complete the signature; sending NewSessionTicket fails, upon which the messages written completely (CertificateVerify and
+     * Finished) are sent along with the alert, which is protected by the keys derived from them */
     sbuf.off = 0;
     ret = ptls_handshake(server, &sbuf, NULL, NULL, NULL);
     ok(ret == PTLS_ERROR_LIBRARY);
-    ok(sbuf.off == 5 + 2 + 1 + server->traffic_protection.enc.aead->algo->tag_size); /* one encrypted alert record */
-    ok(sbuf.off != 0 && sbuf.base[0] == PTLS_CONTENT_TYPE_APPDATA);
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    ok(ret == 0);
+    ok(consumed < sbuf.off);
+    {
+        ptls_buffer_t decbuf;
+        ptls_buffer_init(&decbuf, "", 0);
+        size_t rest = sbuf.off - consumed;
+        ret = ptls_receive(client, &decbuf, sbuf.base + consumed, &rest);
+        ok(ret == PTLS_ALERT_TO_PEER_ERROR(PTLS_ALERT_INTERNAL_ERROR));
+        ptls_buffer_dispose(&decbuf);
+    }
 
     ptls_buffer_dispose(&cbuf);
     ptls_buffer_dispose(&sbuf);
