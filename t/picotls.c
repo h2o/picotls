@@ -1123,7 +1123,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
 
     while (ret == PTLS_ERROR_ASYNC_OPERATION) {
         consumed = sbuf.off;
-        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
         ok(ret == PTLS_ERROR_IN_PROGRESS);
         ok(consumed == sbuf.off);
         ok(cbuf.off == 0);
@@ -1137,7 +1137,7 @@ static void test_handshake(ptls_iovec_t ticket, int mode, int expect_ticket, int
     }
 
     consumed = sbuf.off;
-    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
     ok(ret == 0);
     ok(cbuf.off != 0);
     ok(ptls_handshake_is_complete(client));

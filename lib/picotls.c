@@ -3157,11 +3157,29 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             }
             break;
         case PTLS_EXTENSION_TYPE_ALPN:
+            /* the server can only select one of the protocols that we offered, if any (RFC 9846 Section 4.2, RFC 7301 Section
+             * 3.2) */
+            if (properties != NULL && properties->client.negotiated_protocols.count == 0) {
+                ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                goto Exit;
+            }
             ptls_decode_block(src, end, 2, {
                 ptls_decode_open_block(src, end, 1, {
                     if (src == end) {
                         ret = PTLS_ALERT_DECODE_ERROR;
                         goto Exit;
+                    }
+                    if (properties != NULL) {
+                        size_t i;
+                        for (i = 0; i != properties->client.negotiated_protocols.count; ++i) {
+                            ptls_iovec_t offered = properties->client.negotiated_protocols.list[i];
+                            if (offered.len == end - src && memcmp(offered.base, src, offered.len) == 0)
+                                break;
+                        }
+                        if (i == properties->client.negotiated_protocols.count) {
+                            ret = PTLS_ALERT_ILLEGAL_PARAMETER;
+                            goto Exit;
+                        }
                     }
                     if ((ret = ptls_set_negotiated_protocol(tls, (const char *)src, end - src)) != 0)
                         goto Exit;
