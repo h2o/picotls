@@ -20,6 +20,10 @@
 #include <string.h>
 #include "tassert.h"
 
+#ifdef _KERNEL_MODE
+#define abort() PTLS_WINKERNEL_ABORT()
+#endif
+
 /* CBC */
 void cf_cbc_init(cf_cbc *ctx, const cf_prp *prp, void *prpctx, const uint8_t iv[CF_MAXBLOCK])
 {

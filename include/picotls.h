@@ -30,10 +30,12 @@ extern "C" {
 #include "wincompat.h"
 #endif
 
+#ifndef _KERNEL_MODE
 #include <assert.h>
 #include <inttypes.h>
 #include <string.h>
 #include <sys/types.h>
+#endif
 
 #if __GNUC__ >= 3
 #define PTLS_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -61,7 +63,11 @@ extern "C" {
 #define PTLS_ELEMENTSOF(x) (PTLS_ASSERT_IS_ARRAY_EXPR(x) * sizeof(x) / sizeof((x)[0]))
 
 #ifdef _WINDOWS
+#ifndef _KERNEL_MODE
 #define PTLS_THREADLOCAL __declspec(thread)
+#else
+#define PTLS_THREADLOCAL
+#endif
 #else
 #define PTLS_THREADLOCAL __thread
 #endif
@@ -2060,6 +2066,7 @@ inline uint32_t ptls_log_point_maybe_active(struct st_ptls_log_point_t *point)
         ptls_log__recalc_point(0, point);
     return point->state.active_conns;
 #else
+    (void)point;
     return 0;
 #endif
 }
@@ -2076,6 +2083,8 @@ inline uint32_t ptls_log_conn_maybe_active(ptls_log_conn_state_t *conn, ptls_log
         ptls_log__recalc_conn(0, conn, getsni);
     return conn->state.active_conns;
 #else
+    (void)conn;
+    (void)getsni;
     return 0;
 #endif
 }
@@ -2109,7 +2118,15 @@ inline void ptls_buffer_init(ptls_buffer_t *buf, void *smallbuf, size_t smallbuf
 inline void ptls_buffer_dispose(ptls_buffer_t *buf)
 {
     ptls_buffer__release_memory(buf);
+#ifndef _KERNEL_MODE
     *buf = (ptls_buffer_t){NULL, 0, 0, 0, 0};
+#else
+    buf->base = NULL;
+    buf->off = 0;
+    buf->capacity = 0;
+    buf->is_allocated = 0;
+    buf->align_bits = 0;
+#endif
 }
 
 inline uint8_t *ptls_encode_quicint(uint8_t *p, uint64_t v)
