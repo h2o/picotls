@@ -2042,6 +2042,31 @@ Exit:
     return ret;
 }
 
+/**
+ * Returns if the client sends the ticket_request extension (RFC 9149).
+ */
+static int client_sends_ticket_request(ptls_context_t *ctx)
+{
+    return ctx->save_ticket != NULL &&
+           (ctx->ticket_requests.client.new_session_count != 0 || ctx->ticket_requests.client.resumption_count != 0);
+}
+
+/**
+ * Returns if the extension of given type has been sent by the client through `ptls_handshake_properties_t::additional_extensions`.
+ * When the properties are not supplied, the extension is considered to have been sent.
+ */
+static int client_sent_additional_extension(ptls_handshake_properties_t *properties, uint16_t type)
+{
+    if (properties == NULL)
+        return 1;
+    if (properties->additional_extensions != NULL) {
+        for (ptls_raw_extension_t *ext = properties->additional_extensions; ext->type != UINT16_MAX; ++ext)
+            if (ext->type == type)
+                return 1;
+    }
+    return 0;
+}
+
 static const uint16_t *get_signature_algorithms(ptls_verify_certificate_t *vc)
 {
     /* The list sent when verify callback is not registered */
@@ -2367,8 +2392,7 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                     ptls_buffer_push_block(sendbuf, 1, { ptls_buffer_push(sendbuf, PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY); });
                 });
             }
-            if (ctx->save_ticket != NULL &&
-                (ctx->ticket_requests.client.new_session_count != 0 || ctx->ticket_requests.client.resumption_count != 0)) {
+            if (client_sends_ticket_request(ctx)) {
                 buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_TICKET_REQUEST, {
                     ptls_buffer_push(sendbuf, ctx->ticket_requests.client.new_session_count,
                                      ctx->ticket_requests.client.resumption_count);
@@ -2711,7 +2735,8 @@ ptls_cipher_suite_t *ptls_find_cipher_suite(ptls_cipher_suite_t **cipher_suites,
     return *cs;
 }
 
-static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, const uint8_t *src, const uint8_t *const end)
+static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, const uint8_t *src, const uint8_t *const end,
+                               ptls_handshake_properties_t *properties)
 {
     int ret;
 
@@ -2851,6 +2876,12 @@ static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, c
                               src = end;
                               break;
                           default:
+                              /* RFC 9846 Section 4.3: extension responses not requested by the client MUST be rejected; this
+                               * applies to both ServerHello and HelloRetryRequest */
+                              if (!client_sent_additional_extension(properties, exttype)) {
+                                  ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                                  goto Exit;
+                              }
                               src = end;
                               break;
                           }
@@ -2994,7 +3025,8 @@ static int client_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
     ptls_iovec_t ecdh_secret = {NULL};
     int ret;
 
-    if ((ret = decode_server_hello(tls, &sh, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len)) != 0)
+    if ((ret = decode_server_hello(tls, &sh, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len, properties)) !=
+        0)
         goto Exit;
     if (!(sh.legacy_session_id.len == tls->client.legacy_session_id.len &&
           ptls_mem_equal(sh.legacy_session_id.base, tls->client.legacy_session_id.base, tls->client.legacy_session_id.len))) {
@@ -3199,6 +3231,10 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             skip_early_data = 0;
             break;
         case PTLS_EXTENSION_TYPE_SERVER_CERTIFICATE_TYPE:
+            if (!tls->ctx->use_raw_public_keys) {
+                ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                goto Exit;
+            }
             if (end - src != 1) {
                 ret = PTLS_ALERT_DECODE_ERROR;
                 goto Exit;
@@ -3230,6 +3266,14 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
             src = end;
         } break;
         default:
+            /* RFC 9846 Section 4.3: extension responses not requested by the client MUST be rejected; among the extensions that
+             * picotls sends, supported_groups and ticket_request are those to which the server might respond but are ignored */
+            if (!((type == PTLS_EXTENSION_TYPE_SUPPORTED_GROUPS && tls->ctx->key_exchanges != NULL) ||
+                  (type == PTLS_EXTENSION_TYPE_TICKET_REQUEST && client_sends_ticket_request(tls->ctx)) ||
+                  client_sent_additional_extension(properties, type))) {
+                ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                goto Exit;
+            }
             if (should_collect_unknown_extension(tls, properties, type)) {
                 if (unknown_extensions == &no_unknown_extensions) {
                     if ((unknown_extensions = malloc(sizeof(*unknown_extensions) * (MAX_UNKNOWN_EXTENSIONS + 1))) == NULL) {
@@ -3241,9 +3285,9 @@ static int client_handle_encrypted_extensions(ptls_t *tls, ptls_iovec_t message,
                 if ((ret = collect_unknown_extension(tls, type, src, end, unknown_extensions)) != 0)
                     goto Exit;
             }
+            src = end;
             break;
         }
-        src = end;
     });
 
     if (server_offered_cert_type !=
@@ -3452,7 +3496,8 @@ static int client_handle_certificate_request(ptls_t *tls, ptls_iovec_t message, 
     return PTLS_ERROR_IN_PROGRESS;
 }
 
-static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end, int *got_certs)
+static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end, ptls_handshake_properties_t *properties,
+                              int *got_certs)
 {
     ptls_iovec_t certs[16];
     size_t num_certs = 0;
@@ -3482,6 +3527,12 @@ static int handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *en
                     (ret = tls->ctx->on_extension->cb(tls->ctx->on_extension, tls, PTLS_HANDSHAKE_TYPE_CERTIFICATE, type,
                                                       ptls_iovec_init(src, end - src))) != 0)
                     goto Exit;
+                /* RFC 9846 Section 4.5.1: extensions in the Certificate message from the server MUST correspond to ones from the
+                 * ClientHello message; picotls does not send such extensions by itself */
+                if (!ptls_is_server(tls) && !client_sent_additional_extension(properties, type)) {
+                    ret = PTLS_ALERT_UNSUPPORTED_EXTENSION;
+                    goto Exit;
+                }
                 src = end;
             });
         }
@@ -3514,22 +3565,24 @@ Exit:
     return ret;
 }
 
-static int client_do_handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end)
+static int client_do_handle_certificate(ptls_t *tls, const uint8_t *src, const uint8_t *end,
+                                        ptls_handshake_properties_t *properties)
 {
     int got_certs, ret;
 
-    if ((ret = handle_certificate(tls, src, end, &got_certs)) != 0)
+    if ((ret = handle_certificate(tls, src, end, properties, &got_certs)) != 0)
         return ret;
     assert(got_certs);
 
     return 0;
 }
 
-static int client_handle_certificate(ptls_t *tls, ptls_iovec_t message)
+static int client_handle_certificate(ptls_t *tls, ptls_iovec_t message, ptls_handshake_properties_t *properties)
 {
     int ret;
 
-    if ((ret = client_do_handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len)) != 0)
+    if ((ret = client_do_handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len,
+                                            properties)) != 0)
         return ret;
 
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
@@ -3538,7 +3591,7 @@ static int client_handle_certificate(ptls_t *tls, ptls_iovec_t message)
     return PTLS_ERROR_IN_PROGRESS;
 }
 
-static int client_handle_compressed_certificate(ptls_t *tls, ptls_iovec_t message)
+static int client_handle_compressed_certificate(ptls_t *tls, ptls_iovec_t message, ptls_handshake_properties_t *properties)
 {
     const uint8_t *src = message.base + PTLS_HANDSHAKE_HEADER_SIZE, *const end = message.base + message.len;
     uint16_t algo;
@@ -3573,7 +3626,7 @@ static int client_handle_compressed_certificate(ptls_t *tls, ptls_iovec_t messag
     });
 
     /* handle */
-    if ((ret = client_do_handle_certificate(tls, uncompressed, uncompressed + uncompressed_size)) != 0)
+    if ((ret = client_do_handle_certificate(tls, uncompressed, uncompressed + uncompressed_size, properties)) != 0)
         goto Exit;
 
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
@@ -3589,7 +3642,8 @@ static int server_handle_certificate(ptls_t *tls, ptls_iovec_t message)
 {
     int got_certs, ret;
 
-    if ((ret = handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len, &got_certs)) != 0)
+    if ((ret = handle_certificate(tls, message.base + PTLS_HANDSHAKE_HEADER_SIZE, message.base + message.len, NULL, &got_certs)) !=
+        0)
         return ret;
 
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
@@ -5991,10 +6045,10 @@ static int handle_client_handshake_message(ptls_t *tls, ptls_message_emitter_t *
     case PTLS_STATE_CLIENT_EXPECT_CERTIFICATE:
         switch (type) {
         case PTLS_HANDSHAKE_TYPE_CERTIFICATE:
-            ret = client_handle_certificate(tls, message);
+            ret = client_handle_certificate(tls, message, properties);
             break;
         case PTLS_HANDSHAKE_TYPE_COMPRESSED_CERTIFICATE:
-            ret = client_handle_compressed_certificate(tls, message);
+            ret = client_handle_compressed_certificate(tls, message, properties);
             break;
         default:
             ret = PTLS_ALERT_UNEXPECTED_MESSAGE;
