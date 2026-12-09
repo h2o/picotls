@@ -6628,7 +6628,6 @@ Exit:
 
 int ptls_export_secret(ptls_t *tls, void *output, size_t outlen, const char *label, ptls_iovec_t context_value, int is_early)
 {
-    ptls_hash_algorithm_t *algo = tls->key_schedule->hashes[0].algo;
     uint8_t *master_secret = is_early ? tls->exporter_master_secret.early : tls->exporter_master_secret.one_rtt,
             derived_secret[PTLS_MAX_DIGEST_SIZE], context_value_hash[PTLS_MAX_DIGEST_SIZE];
     int ret;
@@ -6649,6 +6648,8 @@ int ptls_export_secret(ptls_t *tls, void *output, size_t outlen, const char *lab
         }
         return ret;
     }
+
+    ptls_hash_algorithm_t *algo = tls->key_schedule->hashes[0].algo;
 
     if ((ret = ptls_calc_hash(algo, context_value_hash, context_value.base, context_value.len)) != 0)
         return ret;
