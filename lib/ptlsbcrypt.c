@@ -188,7 +188,7 @@ static int ptls_bcrypt_cipher_setup_crypto(ptls_cipher_context_t *_ctx, int is_e
     }
 
     if (BCRYPT_SUCCESS(ret)) {
-        ret = BCryptSetProperty(hAlgorithm, BCRYPT_CHAINING_MODE, (PBYTE)BCRYPT_CHAIN_MODE_ECB, sizeof(BCRYPT_CHAIN_MODE_ECB), 0);
+        ret = BCryptSetProperty(hAlgorithm, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB, sizeof(BCRYPT_CHAIN_MODE_ECB), 0);
     }
 
     if (BCRYPT_SUCCESS(ret)) {
@@ -499,7 +499,7 @@ static int ptls_bcrypt_aead_setup_crypto(ptls_aead_context_t *_ctx, int is_enc, 
     ret = BCryptOpenAlgorithmProvider(&hAlgorithm, bcrypt_name, NULL, 0);
 
     if (BCRYPT_SUCCESS(ret)) {
-        ret = BCryptSetProperty(hAlgorithm, BCRYPT_CHAINING_MODE, (PBYTE)bcrypt_mode, (ULONG)bcrypt_mode_size, 0);
+        ret = BCryptSetProperty(hAlgorithm, BCRYPT_CHAINING_MODE, (PUCHAR)bcrypt_mode, (ULONG)bcrypt_mode_size, 0);
     }
 
     if (BCRYPT_SUCCESS(ret)) {
