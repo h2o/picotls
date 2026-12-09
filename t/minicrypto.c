@@ -61,6 +61,72 @@ static void test_x25519_key_exchange(void)
     test_key_exchange(&ptls_minicrypto_x25519, &ptls_minicrypto_x25519);
 }
 
+#if PTLS_MINICRYPTO_HAVE_X25519MLKEM768
+static void test_x25519mlkem768_key_exchange(void)
+{
+    ptls_key_exchange_algorithm_t *algo = &ptls_minicrypto_x25519mlkem768;
+
+    ok(algo->post_quantum);
+    test_key_exchange(algo, algo);
+
+    ptls_key_exchange_context_t *ctx;
+    ptls_iovec_t pubkey, secret, client_secret;
+    uint8_t badkey[1216], badct[1120];
+    int ret;
+
+    ret = algo->create(algo, &ctx);
+    ok(ret == 0);
+    ok(ctx->pubkey.len == sizeof(badkey));
+
+    /* an encapsulation key with a coefficient that is not reduced modulo q fails the FIPS 203 modulus check */
+    memcpy(badkey, ctx->pubkey.base, sizeof(badkey));
+    badkey[0] = 0xff;
+    badkey[1] |= 0x0f;
+    ret = algo->exchange(algo, &pubkey, &secret, ptls_iovec_init(badkey, sizeof(badkey)));
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(pubkey.base == NULL);
+    ok(secret.base == NULL);
+
+    /* X25519 outcome being all-zero is rejected */
+    memcpy(badkey, ctx->pubkey.base, sizeof(badkey));
+    memset(badkey + 1184, 0, 32);
+    ret = algo->exchange(algo, &pubkey, &secret, ptls_iovec_init(badkey, sizeof(badkey)));
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(pubkey.base == NULL);
+    ok(secret.base == NULL);
+
+    ret = algo->exchange(algo, &pubkey, &secret, ctx->pubkey);
+    ok(ret == 0);
+    ok(pubkey.len == sizeof(badct));
+    ok(secret.len == 64);
+
+    memcpy(badct, pubkey.base, sizeof(badct));
+    memset(badct + 1088, 0, 32);
+    ret = ctx->on_exchange(&ctx, 0, &client_secret, ptls_iovec_init(badct, sizeof(badct)));
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(client_secret.base == NULL);
+
+    /* a corrupt ML-KEM ciphertext is rejected implicitly; a different secret is derived only for the ML-KEM half */
+    memcpy(badct, pubkey.base, sizeof(badct));
+    badct[0] ^= 1;
+    ret = ctx->on_exchange(&ctx, 0, &client_secret, ptls_iovec_init(badct, sizeof(badct)));
+    ok(ret == 0);
+    ok(client_secret.len == 64);
+    ok(memcmp(client_secret.base, secret.base, 32) != 0);
+    ok(memcmp(client_secret.base + 32, secret.base + 32, 32) == 0);
+    free(client_secret.base);
+
+    ret = ctx->on_exchange(&ctx, 1, &client_secret, pubkey);
+    ok(ret == 0);
+    ok(ctx == NULL);
+    ok(memcmp(client_secret.base, secret.base, 64) == 0);
+
+    free(client_secret.base);
+    free(pubkey.base);
+    free(secret.base);
+}
+#endif
+
 static void test_secp256r1_sign(void)
 {
     const char *msg = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
@@ -214,6 +280,9 @@ int main(int argc, char **argv)
 {
     subtest("secp256r1", test_secp256r1_key_exchange);
     subtest("x25519", test_x25519_key_exchange);
+#if PTLS_MINICRYPTO_HAVE_X25519MLKEM768
+    subtest("x25519mlkem768", test_x25519mlkem768_key_exchange);
+#endif
     subtest("secp256r1-sign", test_secp256r1_sign);
 
     ptls_iovec_t cert = ptls_iovec_init(SECP256R1_CERTIFICATE, sizeof(SECP256R1_CERTIFICATE) - 1);

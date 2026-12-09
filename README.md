@@ -27,10 +27,12 @@ License and the cryptographic algorithms supported by the crypto bindings are as
 
 | Binding | License | Key Exchange | Certificate | AEAD cipher |
 |:-----:|:-----:|:-----:|:-----:|:-----:|
-| minicrypto | [CC0](https://github.com/ctz/cifra/) / [2-clause BSD](https://github.com/kmackay/micro-ecc) | secp256r1, x25519 | ECDSA (secp256r1)<sup>1</sup> | AES-128-GCM, chacha20-poly1305, AEGIS-128L (using libaegis), AEGIS-256 (using libaegis) |
+| minicrypto | [CC0](https://github.com/ctz/cifra/) / [2-clause BSD](https://github.com/kmackay/micro-ecc) / [MIT](https://github.com/pq-code-package/mlkem-native) | secp256r1, x25519, X25519MLKEM768 (using mlkem-native)<sup>2</sup> | ECDSA (secp256r1)<sup>1</sup> | AES-128-GCM, chacha20-poly1305, AEGIS-128L (using libaegis), AEGIS-256 (using libaegis) |
 | OpenSSL | OpenSSL | secp256r1, secp384r1, secp521r1, x25519 | RSA, ECDSA (secp256r1, secp384r1, secp521r1), ed25519 | AES-128-GCM, AES-256-GCM, chacha20-poly1305, AEGIS-128L (using libaegis), AEGIS-256 (using libaegis) |
 
 Note 1: Minicrypto binding is capable of signing a handshake using the certificate's key, but cannot verify a signature sent by the peer.
+
+Note 2: CMake builds X25519MLKEM768 when the `deps/mlkem-native` submodule is checked out, and then defines `PTLS_MINICRYPTO_HAVE_X25519MLKEM768`. Applications that do not link to the CMake targets have to define the macro themselves. The group is not in `ptls_minicrypto_key_exchanges`; to offer it, add `&ptls_minicrypto_x25519mlkem768` to `ptls_context_t.key_exchanges`.
 
 Building picotls
 ---
