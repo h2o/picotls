@@ -2244,7 +2244,9 @@ inline void ptls_hash_clone_memcpy(void *dst, const void *src, size_t size)
     {                                                                                                                              \
         struct name##_context_t *ctx = (struct name##_context_t *)_ctx;                                                            \
         if (mode == PTLS_HASH_FINAL_MODE_SNAPSHOT) {                                                                               \
-            ctx_type copy = ctx->ctx;                                                                                              \
+            /* clone, not a struct copy: a PSA hash operation may refer to state held by the driver */                             \
+            ctx_type copy;                                                                                                         \
+            clone_func(&copy, &ctx->ctx, sizeof(copy));                                                                            \
             final_func(&copy, md);                                                                                                 \
             ptls_clear_memory(&copy, sizeof(copy));                                                                                \
             return;                                                                                                                \

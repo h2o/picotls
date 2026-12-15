@@ -157,6 +157,18 @@ static void test_hash(ptls_hash_algorithm_t *hash)
     int ret = ptls_calc_hash(hash, digest, "", 0);
     ok(ret == 0);
     ok(memcmp(digest, hash->empty_digest, hash->digest_size) == 0);
+
+    /* a snapshot must leave the running hash intact (some backends keep the hash state outside the context) */
+    uint8_t expected[PTLS_MAX_DIGEST_SIZE];
+    ptls_hash_context_t *hctx = hash->create();
+    hctx->update(hctx, "abc", 3);
+    hctx->final(hctx, digest, PTLS_HASH_FINAL_MODE_SNAPSHOT);
+    ptls_calc_hash(hash, expected, "abc", 3);
+    ok(memcmp(digest, expected, hash->digest_size) == 0);
+    hctx->update(hctx, "def", 3);
+    hctx->final(hctx, digest, PTLS_HASH_FINAL_MODE_FREE);
+    ptls_calc_hash(hash, expected, "abcdef", 6);
+    ok(memcmp(digest, expected, hash->digest_size) == 0);
 }
 
 static void test_sha256(void)
@@ -169,6 +181,67 @@ static void test_sha384(void)
     ptls_cipher_suite_t *cs = find_cipher(ctx, PTLS_CIPHER_SUITE_AES_256_GCM_SHA384);
     if (cs != NULL)
         test_hash(cs->hash);
+}
+
+/* A hash whose context only points to its state, like the PSA operation of a driver that keeps the state elsewhere (e.g.
+ * ESP-IDF's SHA accelerator driver). A snapshot that copies the context instead of cloning it shares the state with the
+ * running hash; finishing the snapshot then finishes the running hash too. The states come from a pool, so that such a
+ * bug is reported instead of causing a use-after-free. */
+static struct st_external_hash_state_t {
+    uint8_t sum;
+    unsigned finished : 1;
+    unsigned updated_after_final : 1;
+} external_hash_states[4];
+static size_t external_hash_num_states;
+
+typedef struct st_external_hash_ctx_t {
+    struct st_external_hash_state_t *state;
+} external_hash_ctx_t;
+
+static void external_hash_do_init(external_hash_ctx_t *ctx)
+{
+    assert(external_hash_num_states < PTLS_ELEMENTSOF(external_hash_states));
+    ctx->state = &external_hash_states[external_hash_num_states++];
+    *ctx->state = (struct st_external_hash_state_t){0};
+}
+
+static void external_hash_do_update(external_hash_ctx_t *ctx, const void *src, size_t len)
+{
+    if (ctx->state->finished)
+        ctx->state->updated_after_final = 1;
+    for (size_t i = 0; i != len; ++i)
+        ctx->state->sum += ((const uint8_t *)src)[i];
+}
+
+static void external_hash_do_final(external_hash_ctx_t *ctx, void *md)
+{
+    *(uint8_t *)md = ctx->state->sum;
+    ctx->state->finished = 1;
+}
+
+static void external_hash_do_clone(external_hash_ctx_t *dst, external_hash_ctx_t *src, size_t unused)
+{
+    external_hash_do_init(dst);
+    *dst->state = *src->state;
+}
+
+ptls_define_hash6(external_hash, external_hash_ctx_t, external_hash_do_init, external_hash_do_update, external_hash_do_final,
+                  external_hash_do_clone);
+
+static void test_hash_snapshot_external_state(void)
+{
+    uint8_t md;
+
+    external_hash_num_states = 0;
+    ptls_hash_context_t *hctx = external_hash_create();
+    hctx->update(hctx, "\x01\x02", 2);
+    hctx->final(hctx, &md, PTLS_HASH_FINAL_MODE_SNAPSHOT);
+    ok(md == 3);
+    struct st_external_hash_state_t *running = ((struct external_hash_context_t *)hctx)->ctx.state;
+    hctx->update(hctx, "\x04", 1);
+    ok(!running->updated_after_final);
+    hctx->final(hctx, &md, PTLS_HASH_FINAL_MODE_FREE);
+    ok(md == 7);
 }
 
 static void test_hmac_sha256(void)
@@ -3802,6 +3875,7 @@ void test_picotls(void)
     subtest("select_cipher", test_select_cipher);
     subtest("sha256", test_sha256);
     subtest("sha384", test_sha384);
+    subtest("hash-snapshot-external-state", test_hash_snapshot_external_state);
     subtest("hmac-sha256", test_hmac_sha256);
     subtest("hkdf", test_hkdf);
     subtest("aes128gcm", test_aes128gcm);

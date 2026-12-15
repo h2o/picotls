@@ -67,6 +67,7 @@ void ptls_mbedtls_random_bytes(void *buf, size_t len)
     }                                                                                                                              \
     static void name##_do_clone(psa_hash_operation_t *dst, psa_hash_operation_t *src, size_t unused)                               \
     {                                                                                                                              \
+        *dst = psa_hash_operation_init(); /* psa_hash_clone() requires an inactive target */                                       \
         CALL_WITH_CHECK(psa_hash_clone, src, dst);                                                                                 \
     }                                                                                                                              \
     ptls_define_hash6(name, psa_hash_operation_t, name##_do_init, name##_do_update, name##_do_final, name##_do_clone);             \
