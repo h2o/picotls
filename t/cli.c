@@ -374,6 +374,8 @@ static void usage(const char *cmd)
            "  -k key-file          specifies the credentials for signing the certificate\n"
            "  -K key-file          ECH private key for each ECH config provided by -E\n"
            "  -l log-file          file to log events (incl. traffic secrets)\n"
+           "  -G count             number of key shares to be sent, taken from the head of\n"
+           "                       the named groups specified by -N (default: 1)\n"
            "  -n                   negotiates the key exchange method (i.e. wait for HRR)\n"
            "  -N named-group       named group to be used (default: secp256r1); if \"null\"\n"
            "                       is specified alongside `-p`, external PSK handshake with\n"
@@ -469,7 +471,7 @@ int main(int argc, char **argv)
     int family = 0;
     const char *raw_pub_key_file = NULL, *cert_location = NULL;
 
-    while ((ch = getopt(argc, argv, "46abBC:c:i:Ij:k:nN:es:Sr:p:P:E:K:l:T:uy:vV:h")) != -1) {
+    while ((ch = getopt(argc, argv, "46abBC:c:i:Ij:k:G:nN:es:Sr:p:P:E:K:l:T:uy:vV:h")) != -1) {
         switch (ch) {
         case '4':
             family = AF_INET;
@@ -512,6 +514,16 @@ int main(int argc, char **argv)
         case 'k':
             load_private_key(&ctx, optarg);
             break;
+        case 'G': {
+            char *end;
+            errno = 0;
+            unsigned long count = strtoul(optarg, &end, 10);
+            if (optarg[0] < '0' || optarg[0] > '9' || *end != '\0' || errno == ERANGE || count > UINT8_MAX) {
+                fprintf(stderr, "invalid argument passed to -G\n");
+                exit(1);
+            }
+            ctx.key_share_count = (uint8_t)count;
+        } break;
         case 'n':
             hsprop.client.negotiate_before_key_exchange = 1;
             break;
@@ -670,6 +682,17 @@ int main(int argc, char **argv)
     }
     if (key_exchanges[0] == NULL)
         key_exchanges[0] = &ptls_openssl_secp256r1;
+    if (ctx.key_share_count != 0) {
+        size_t num_key_exchanges = 0;
+        if (ctx.key_exchanges != NULL)
+            while (ctx.key_exchanges[num_key_exchanges] != NULL)
+                ++num_key_exchanges;
+        if (ctx.key_share_count > num_key_exchanges) {
+            fprintf(stderr, "-G %u exceeds the number of named groups being specified (%zu)\n", (unsigned)ctx.key_share_count,
+                    num_key_exchanges);
+            exit(1);
+        }
+    }
     if (cipher_suites[0] == NULL) {
         for (size_t i = 0; ptls_openssl_cipher_suites[i] != NULL; ++i)
             cipher_suites[i] = ptls_openssl_cipher_suites[i];

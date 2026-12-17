@@ -389,8 +389,9 @@ typedef const struct st_ptls_key_exchange_algorithm_t {
      */
     uint16_t id;
     /**
-     * if the key exchange is (or includes) a post-quantum algorithm; when both endpoints support such a group but the client sent
-     * a classical key share, the server sends HelloRetryRequest to upgrade
+     * if the key exchange is (or includes) a post-quantum algorithm; when the client sends key shares for both post-quantum and
+     * classical groups that the server supports, the server adopts the post-quantum one. When both endpoints support such a group
+     * but the client sent only classical key shares, the server sends HelloRetryRequest to upgrade
      */
     unsigned post_quantum : 1;
     /**
@@ -1091,6 +1092,14 @@ struct st_ptls_context_t {
             uint8_t max_count;
         } server;
     } ticket_requests;
+    /**
+     * Number of key shares the client sends in its first ClientHello, taken from the head of `key_exchanges` in order. Zero
+     * defaults to one. Must not exceed the number of entries in `key_exchanges` (zero entries if NULL). Ignored when:
+     *  resuming with a session ticket (only the ticket's group is offered);
+     *  when `negotiate_before_key_exchange` is set in the handshake properties;
+     *  and by servers.
+     */
+    uint8_t key_share_count;
 };
 
 typedef struct st_ptls_raw_extension_t {
