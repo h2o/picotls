@@ -1634,13 +1634,19 @@ static size_t calc_server_hello_cipher_suite_offset(ptls_buffer_t *buf)
 }
 
 /**
- * Sends `hrr` to a client that offers only secp256r1, and checks that the client responds as `expected_ret` indicates.
+ * Sends `hrr` to a client that offers `key_exchanges` (or only secp256r1 if NULL) with the given `key_share_count`, and checks that
+ * the client responds as `expected_ret` indicates. If `ch1` and `ch2` are non-NULL, the first and the second ClientHello sent by
+ * the client are stored.
  */
-static void do_test_client_handle_hrr(const uint8_t *hrr, size_t hrr_len, int expected_ret)
+static void do_test_client_handle_hrr_ex(const uint8_t *hrr, size_t hrr_len, ptls_key_exchange_algorithm_t **key_exchanges,
+                                         uint8_t key_share_count, int expected_ret, ptls_buffer_t *ch1, ptls_buffer_t *ch2)
 {
     ok(ctx->key_exchanges[0]->id == PTLS_GROUP_SECP256R1);
-    ptls_key_exchange_algorithm_t **key_exchanges_orig = ctx->key_exchanges, *key_exchanges[] = {ctx->key_exchanges[0], NULL};
-    ctx->key_exchanges = key_exchanges;
+    ptls_key_exchange_algorithm_t **key_exchanges_orig = ctx->key_exchanges,
+                                  *default_key_exchanges[] = {ctx->key_exchanges[0], NULL};
+    ctx->key_exchanges = key_exchanges != NULL ? key_exchanges : default_key_exchanges;
+    uint8_t key_share_count_orig = ctx->key_share_count;
+    ctx->key_share_count = key_share_count;
 
     ptls_cipher_suite_t **cipher_suites_orig = ctx->cipher_suites,
                         *cipher_suites[] = {find_cipher(ctx, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256), NULL};
@@ -1661,19 +1667,36 @@ static void do_test_client_handle_hrr(const uint8_t *hrr, size_t hrr_len, int ex
     ret = ptls_handshake(client, &cbuf, NULL, NULL, NULL);
     ok(ret == PTLS_ERROR_IN_PROGRESS);
     ok(cbuf.off != 0);
+    if (ch1 != NULL) {
+        ch1->off = 0;
+        ok(ptls_buffer__do_pushv(ch1, cbuf.base, cbuf.off) == 0);
+    }
     cbuf.off = 0;
 
     consumed = hrr_len;
     ret = ptls_handshake(client, &cbuf, hrr, &consumed, NULL);
     ok(ret == expected_ret);
     ok(consumed == hrr_len);
+    if (ch2 != NULL) {
+        ch2->off = 0;
+        ok(ptls_buffer__do_pushv(ch2, cbuf.base, cbuf.off) == 0);
+    }
 
     ptls_buffer_dispose(&cbuf);
     ptls_free(client);
 
     ctx->key_exchanges = key_exchanges_orig;
+    ctx->key_share_count = key_share_count_orig;
     ctx->cipher_suites = cipher_suites_orig;
     ctx->send_change_cipher_spec = send_change_cipher_spec_orig;
+}
+
+/**
+ * Sends `hrr` to a client that offers only secp256r1, and checks that the client responds as `expected_ret` indicates.
+ */
+static void do_test_client_handle_hrr(const uint8_t *hrr, size_t hrr_len, int expected_ret)
+{
+    do_test_client_handle_hrr_ex(hrr, hrr_len, NULL, 0, expected_ret, NULL, NULL);
 }
 
 /* when echoing a cookie received in HRR, the second CH can exceed the maximum size of a record */
@@ -1780,15 +1803,18 @@ static void test_hrr_without_change(void)
 /**
  * HRR that carries a cookie but not key_share is accepted.
  */
+/**
+ * HelloRetryRequest record carrying a cookie but no key_share (cipher-suite: TLS_AES_128_GCM_SHA256)
+ */
+static const uint8_t hrr_cookie_only[] = {0x16, 0x03, 0x03, 0x00, 0x3c, 0x02, 0x00, 0x00, 0x38, 0x03, 0x03, 0xcf, 0x21,
+                                          0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+                                          0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+                                          0xc8, 0xa8, 0x33, 0x9c, 0x00, 0x13, 0x01, 0x00, 0x00, 0x10, 0x00, 0x2b, 0x00,
+                                          0x02, 0x03, 0x04, 0x00, 0x2c, 0x00, 0x06, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef};
+
 static void test_hrr_cookie_only(void)
 {
-    static const uint8_t hrr[] = {0x16, 0x03, 0x03, 0x00, 0x3c, 0x02, 0x00, 0x00, 0x38, 0x03, 0x03, 0xcf, 0x21,
-                                  0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
-                                  0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
-                                  0xc8, 0xa8, 0x33, 0x9c, 0x00, 0x13, 0x01, 0x00, 0x00, 0x10, 0x00, 0x2b, 0x00,
-                                  0x02, 0x03, 0x04, 0x00, 0x2c, 0x00, 0x06, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef};
-
-    do_test_client_handle_hrr(hrr, sizeof(hrr), PTLS_ERROR_IN_PROGRESS);
+    do_test_client_handle_hrr(hrr_cookie_only, sizeof(hrr_cookie_only), PTLS_ERROR_IN_PROGRESS);
 }
 
 static void test_hrr_cipher_suite_mismatch(void)
@@ -2329,7 +2355,7 @@ static void test_enforce_retry_stateless(void)
     test_enforce_retry(1);
 }
 
-static void do_test_pq_retry(int client_prefers_pq, int server_supports_pq, int use_cookie)
+static void do_test_pq_retry(int client_prefers_pq, int server_supports_pq, int use_cookie, int key_share_count)
 {
     assert(ctx->key_exchanges[0] != NULL && ctx->key_exchanges[0]->id == ctx_peer->key_exchanges[0]->id);
 
@@ -2360,10 +2386,12 @@ static void do_test_pq_retry(int client_prefers_pq, int server_supports_pq, int 
 
     ptls_context_t ctx_client = *ctx, ctx_server = *ctx_peer;
     ctx_client.key_exchanges = client_keyex;
+    ctx_client.key_share_count = key_share_count;
     ctx_server.key_exchanges = server_keyex;
 
-    /* the client sends a key share only for its most preferred group, so HRR is expected when it prefers classical */
-    int expect_retry = !client_prefers_pq && server_supports_pq;
+    /* When the client sends a key share only for its most preferred group, HRR is expected if it prefers classical. When it sends
+     * key shares for both, the server adopts the PQ key share regardless of the client's order, without HRR. */
+    int expect_retry = !client_prefers_pq && server_supports_pq && key_share_count < 2;
     uint16_t expected_group = server_supports_pq ? client_pq.id : ctx->key_exchanges[0]->id;
 
     ptls_t *client, *server;
@@ -2438,9 +2466,12 @@ static void do_test_pq_retry(int client_prefers_pq, int server_supports_pq, int 
 
 static void test_pq_retry(int use_cookie)
 {
-    subtest("client-prefers-classical", do_test_pq_retry, 0, 1, use_cookie);
-    subtest("client-prefers-pq", do_test_pq_retry, 1, 1, use_cookie);
-    subtest("server-without-pq", do_test_pq_retry, 0, 0, use_cookie);
+    subtest("client-prefers-classical", do_test_pq_retry, 0, 1, use_cookie, 0);
+    subtest("client-prefers-pq", do_test_pq_retry, 1, 1, use_cookie, 0);
+    subtest("server-without-pq", do_test_pq_retry, 0, 0, use_cookie, 0);
+    subtest("client-prefers-classical-two-key-shares", do_test_pq_retry, 0, 1, use_cookie, 2);
+    subtest("client-prefers-pq-two-key-shares", do_test_pq_retry, 1, 1, use_cookie, 2);
+    subtest("server-without-pq-two-key-shares", do_test_pq_retry, 0, 0, use_cookie, 2);
 }
 
 static void test_pq_retry_stateful(void)
@@ -2451,6 +2482,710 @@ static void test_pq_retry_stateful(void)
 static void test_pq_retry_stateless(void)
 {
     test_pq_retry(1);
+}
+
+/* tests for `ptls_context_t::key_share_count` */
+
+#define KST_GROUP_A 0xfe00
+#define KST_GROUP_B 0xfe01
+#define KST_GROUP_C 0xfe02
+#define KST_MAX_GROUPS 8
+
+/* key exchange contexts created by the client are counted, so that the tests can check that all of them are released */
+static int (*kst_backend_create)(ptls_key_exchange_algorithm_t *algo, ptls_key_exchange_context_t **ctx);
+static int (*kst_backend_on_exchange)(ptls_key_exchange_context_t **keyex, int release, ptls_iovec_t *secret, ptls_iovec_t peerkey);
+static size_t kst_num_contexts;
+/* if set, the key exchange fails as it would when the peer's key is malformed (i.e., the context is released but no secret is
+ * derived) */
+static int kst_fail_exchange;
+
+static int kst_on_exchange(ptls_key_exchange_context_t **keyex, int release, ptls_iovec_t *secret, ptls_iovec_t peerkey)
+{
+    int fail = kst_fail_exchange && secret != NULL;
+    int ret = kst_backend_on_exchange(keyex, release, fail ? NULL : secret, peerkey);
+    if (fail && ret == 0)
+        ret = PTLS_ALERT_DECODE_ERROR;
+    if (release)
+        --kst_num_contexts;
+    return ret;
+}
+
+static int kst_create(ptls_key_exchange_algorithm_t *algo, ptls_key_exchange_context_t **ctx)
+{
+    int ret;
+
+    if ((ret = kst_backend_create(algo, ctx)) == 0) {
+        kst_backend_on_exchange = (*ctx)->on_exchange;
+        (*ctx)->on_exchange = kst_on_exchange;
+        ++kst_num_contexts;
+    }
+    return ret;
+}
+
+/**
+ * Fake groups using private-use codepoints, backed by the first key exchange of `ctx` (client) or `ctx_peer` (server).
+ */
+static struct {
+    struct st_ptls_key_exchange_algorithm_t client[3], server[3];
+} kst_groups;
+
+static void kst_setup_groups(void)
+{
+    static const uint16_t ids[] = {KST_GROUP_A, KST_GROUP_B, KST_GROUP_C};
+    static const char *names[] = {"fake-group-a", "fake-group-b", "fake-group-c"};
+
+    assert(ctx->key_exchanges[0] != NULL && ctx->key_exchanges[0]->id == ctx_peer->key_exchanges[0]->id);
+    kst_backend_create = ctx->key_exchanges[0]->create;
+    kst_num_contexts = 0;
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(ids); ++i) {
+        kst_groups.client[i] = (struct st_ptls_key_exchange_algorithm_t){.id = ids[i],
+                                                                         .create = kst_create,
+                                                                         .exchange = ctx->key_exchanges[0]->exchange,
+                                                                         .data = ctx->key_exchanges[0]->data,
+                                                                         .name = names[i]};
+        kst_groups.server[i] = (struct st_ptls_key_exchange_algorithm_t){.id = ids[i],
+                                                                         .create = ctx_peer->key_exchanges[0]->create,
+                                                                         .exchange = ctx_peer->key_exchanges[0]->exchange,
+                                                                         .data = ctx_peer->key_exchanges[0]->data,
+                                                                         .name = names[i]};
+    }
+}
+
+/**
+ * Builds a NULL-terminated list of fake groups (`client` or `server` side), given a string such as "AB".
+ */
+static void kst_build_list(ptls_key_exchange_algorithm_t **list, int is_server, const char *groups)
+{
+    size_t i;
+    for (i = 0; groups[i] != '\0'; ++i)
+        list[i] = is_server ? &kst_groups.server[groups[i] - 'A'] : &kst_groups.client[groups[i] - 'A'];
+    list[i] = NULL;
+}
+
+/**
+ * Extracts the key_share extension of the ClientHello carried by the handshake records in `records`. Group IDs of the key shares
+ * are returned in `groups`, and the extension body is returned in `ext` (pointing into `msgbuf`). `ext->base` is set to NULL if the
+ * extension was not found.
+ */
+static int kst_parse_client_hello(ptls_buffer_t *records, ptls_buffer_t *msgbuf, uint16_t *groups, size_t *num_groups,
+                                  ptls_iovec_t *ext)
+{
+    const uint8_t *src, *end;
+    size_t off;
+    int ret;
+
+    *num_groups = 0;
+    *ext = ptls_iovec_init(NULL, 0);
+    msgbuf->off = 0;
+
+    /* concatenate the payload of handshake records (CCS records might be interleaved) */
+    for (off = 0; off + 5 <= records->off; off += 5 + ntoh16(records->base + off + 3)) {
+        if (records->base[off] == PTLS_CONTENT_TYPE_HANDSHAKE)
+            ptls_buffer_pushv(msgbuf, records->base + off + 5, ntoh16(records->base + off + 3));
+    }
+
+    src = msgbuf->base;
+    end = src + msgbuf->off;
+    if (end - src < 4 || src[0] != PTLS_HANDSHAKE_TYPE_CLIENT_HELLO || end - (src + 4) < ntoh24(src + 1)) {
+        ret = PTLS_ALERT_DECODE_ERROR;
+        goto Exit;
+    }
+    end = src + 4 + ntoh24(src + 1);
+    src += 4;
+    if (end - src < 2 + PTLS_HELLO_RANDOM_SIZE) {
+        ret = PTLS_ALERT_DECODE_ERROR;
+        goto Exit;
+    }
+    src += 2 + PTLS_HELLO_RANDOM_SIZE;
+    ptls_decode_open_block(src, end, 1, { src = end; }); /* legacy_session_id */
+    ptls_decode_open_block(src, end, 2, { src = end; }); /* cipher_suites */
+    ptls_decode_open_block(src, end, 1, { src = end; }); /* legacy_compression_methods */
+    ptls_decode_block(src, end, 2, {
+        while (src != end) {
+            uint16_t type;
+            if ((ret = ptls_decode16(&type, &src, end)) != 0)
+                goto Exit;
+            ptls_decode_open_block(src, end, 2, {
+                if (type == PTLS_EXTENSION_TYPE_KEY_SHARE) {
+                    *ext = ptls_iovec_init(src, end - src);
+                    ptls_decode_block(src, end, 2, {
+                        while (src != end) {
+                            uint16_t group;
+                            ptls_iovec_t key;
+                            if ((ret = decode_key_share_entry(&group, &key, &src, end)) != 0)
+                                goto Exit;
+                            if (*num_groups == KST_MAX_GROUPS) {
+                                ret = PTLS_ALERT_DECODE_ERROR;
+                                goto Exit;
+                            }
+                            groups[(*num_groups)++] = group;
+                        }
+                    });
+                }
+                src = end;
+            });
+        }
+    });
+
+    ret = 0;
+Exit:
+    return ret;
+}
+
+/**
+ * Checks that the ClientHello in `records` carries key shares for `expected` groups (a string such as "AB"), in that order.
+ */
+static void kst_check_client_hello(ptls_buffer_t *records, ptls_buffer_t *msgbuf, const char *expected, ptls_iovec_t *ext)
+{
+    uint16_t groups[KST_MAX_GROUPS];
+    size_t num_groups;
+
+    ok(kst_parse_client_hello(records, msgbuf, groups, &num_groups, ext) == 0);
+    ok(ext->base != NULL);
+    ok(num_groups == strlen(expected));
+    for (size_t i = 0; i < num_groups && expected[i] != '\0'; ++i)
+        ok(groups[i] == KST_GROUP_A + (expected[i] - 'A'));
+}
+
+/**
+ * Replaces the group of the key_share extension in a ServerHello carried by `records` (no HRR), from `from` to `to`.
+ */
+static int kst_rewrite_server_hello_group(ptls_buffer_t *records, uint16_t from, uint16_t to)
+{
+    for (size_t off = 5; off + 6 <= records->off; ++off) {
+        const uint8_t *p = records->base + off;
+        if (ntoh16(p) == PTLS_EXTENSION_TYPE_KEY_SHARE && ntoh16(p + 4) == from) {
+            records->base[off + 4] = (uint8_t)(to >> 8);
+            records->base[off + 5] = (uint8_t)to;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct kst_params_t {
+    /**
+     * groups supported by the client and the server, using letters (e.g., "AB")
+     */
+    const char *client_groups, *server_groups;
+    /**
+     * groups to be marked as post-quantum on both sides, using letters; NULL if none
+     */
+    const char *pq_groups;
+    uint8_t key_share_count;
+    int negotiate_before_key_exchange;
+    int enforce_retry;
+    int use_cookie;
+    int external_psk;
+    int server_require_dhe_on_psk;
+    /**
+     * session ticket to be used
+     */
+    ptls_iovec_t ticket;
+    /**
+     * if a session ticket is to be issued and saved in `saved_tickets[0]`
+     */
+    int issue_ticket;
+    /**
+     * key shares expected in the first ClientHello
+     */
+    const char *ch1;
+    /**
+     * key shares expected in the second ClientHello; NULL if HelloRetryRequest is not expected
+     */
+    const char *ch2;
+    /**
+     * if the key shares of the second ClientHello are expected to be identical to those of the first
+     */
+    int ch2_resends_key_shares;
+    /**
+     * if non-zero, the group of the ServerHello is rewritten to this value, and the client is expected to reject it
+     */
+    uint16_t rewrite_server_hello_group;
+    /**
+     * expected negotiated group (zero if none)
+     */
+    uint16_t expected_group;
+    /**
+     * if the handshake is expected to use the PSK (either external or resumption)
+     */
+    int expect_psk_handshake;
+};
+
+static void kst_run(const struct kst_params_t *p)
+{
+    ptls_key_exchange_algorithm_t *client_groups[KST_MAX_GROUPS], *server_groups[KST_MAX_GROUPS];
+    ptls_context_t ctx_client = *ctx, ctx_server = *ctx_peer;
+    ptls_encrypt_ticket_t et = {on_copy_ticket};
+    ptls_save_ticket_t st = {on_save_ticket};
+    ptls_handshake_properties_t client_hs_prop = {{{{NULL}, p->ticket}}}, server_hs_prop = {{{{NULL}}}};
+    ptls_buffer_t cbuf, sbuf, decbuf, ch1buf, ch2buf;
+    ptls_iovec_t ch1_ext, ch2_ext;
+    ptls_t *client, *server;
+    size_t consumed;
+    int ret;
+
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(kst_groups.client); ++i)
+        kst_groups.client[i].post_quantum = kst_groups.server[i].post_quantum =
+            p->pq_groups != NULL && strchr(p->pq_groups, 'A' + (int)i) != NULL;
+    kst_build_list(client_groups, 0, p->client_groups);
+    kst_build_list(server_groups, 1, p->server_groups);
+    ctx_client.key_exchanges = client_groups;
+    ctx_client.key_share_count = p->key_share_count;
+    ctx_server.key_exchanges = server_groups;
+    if (p->issue_ticket) {
+        ctx_client.save_ticket = &st;
+        ctx_server.encrypt_ticket = &et;
+        ctx_server.ticket_lifetime = 86400;
+    }
+    if (p->ticket.base != NULL) {
+        ctx_server.encrypt_ticket = &et;
+        ctx_server.ticket_lifetime = 86400;
+    }
+    if (p->external_psk) {
+        /* hash algorithms are looked up by each side, as the client and the server might be using different backends */
+        ptls_cipher_suite_t *client_cs = find_cipher(ctx, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256),
+                            *server_cs = find_cipher(ctx_peer, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256);
+        assert(client_cs != NULL && server_cs != NULL);
+        ctx_client.pre_shared_key.identity = ctx_server.pre_shared_key.identity = ptls_iovec_init("kst", 3);
+        ctx_client.pre_shared_key.secret = ctx_server.pre_shared_key.secret = ptls_iovec_init("0123456789abcdef", 16);
+        ctx_client.pre_shared_key.hash = client_cs->hash;
+        ctx_server.pre_shared_key.hash = server_cs->hash;
+    }
+    ctx_server.require_dhe_on_psk = p->server_require_dhe_on_psk;
+
+    client_hs_prop.client.negotiate_before_key_exchange = p->negotiate_before_key_exchange;
+    server_hs_prop.server.cookie.key = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    server_hs_prop.server.enforce_retry = p->enforce_retry;
+    server_hs_prop.server.retry_uses_cookie = p->use_cookie;
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+    ptls_buffer_init(&decbuf, "", 0);
+    ptls_buffer_init(&ch1buf, "", 0);
+    ptls_buffer_init(&ch2buf, "", 0);
+    kst_num_contexts = 0;
+
+    client = ptls_new(&ctx_client, 0);
+    server = ptls_new(&ctx_server, 1);
+    if (test_client_ech_configs.base != NULL) {
+        ptls_set_server_name(client, "test.example.com", 0);
+        client_hs_prop.client.ech.configs = test_client_ech_configs;
+    }
+
+    /* first ClientHello */
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, &client_hs_prop);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    kst_check_client_hello(&cbuf, &ch1buf, p->ch1, &ch1_ext);
+    ok(kst_num_contexts == strlen(p->ch1));
+
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
+    ok(consumed == cbuf.off);
+    cbuf.off = 0;
+
+    if (p->ch2 != NULL) {
+        /* HelloRetryRequest, then the second ClientHello */
+        if (p->use_cookie) {
+            ok(ret == PTLS_ERROR_STATELESS_RETRY);
+            ptls_free(server);
+            server = ptls_new(&ctx_server, 1);
+        } else {
+            ok(ret == PTLS_ERROR_IN_PROGRESS);
+        }
+        consumed = sbuf.off;
+        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
+        ok(ret == PTLS_ERROR_IN_PROGRESS);
+        ok(consumed == sbuf.off);
+        sbuf.off = 0;
+        kst_check_client_hello(&cbuf, &ch2buf, p->ch2, &ch2_ext);
+        ok(kst_num_contexts == strlen(p->ch2));
+        if (p->ch2_resends_key_shares)
+            ok(ch1_ext.len == ch2_ext.len && memcmp(ch1_ext.base, ch2_ext.base, ch1_ext.len) == 0);
+        consumed = cbuf.off;
+        ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, &server_hs_prop);
+        ok(consumed == cbuf.off);
+        cbuf.off = 0;
+    }
+    ok(ret == 0);
+
+    if (p->rewrite_server_hello_group != 0) {
+        /* the client has to reject a ServerHello carrying a key share for a group that it did not send a key share for */
+        ok(kst_rewrite_server_hello_group(&sbuf, p->expected_group, p->rewrite_server_hello_group));
+        consumed = sbuf.off;
+        ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
+        ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+        ptls_free(client);
+        ok(kst_num_contexts == 0);
+        ptls_free(server);
+        goto Exit;
+    }
+
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, &client_hs_prop);
+    ok(ret == 0);
+    ok(kst_num_contexts == 0); /* every key share is released once ServerHello is processed */
+    if (consumed < sbuf.off) {
+        /* process NewSessionTicket */
+        size_t rest = sbuf.off - consumed;
+        memmove(sbuf.base, sbuf.base + consumed, rest);
+        consumed = rest;
+        ret = ptls_receive(client, &decbuf, sbuf.base, &consumed);
+        ok(ret == 0);
+        ok(consumed == rest);
+    }
+    sbuf.off = 0;
+    if (p->issue_ticket)
+        ok(saved_tickets[0].base != NULL);
+
+    ret = ptls_send(client, &cbuf, "hello world", 11);
+    ok(ret == 0);
+    consumed = cbuf.off;
+    ret = ptls_receive(server, &decbuf, cbuf.base, &consumed);
+    ok(ret == 0);
+    ok(consumed == cbuf.off);
+    ok(decbuf.off == 11 && memcmp(decbuf.base, "hello world", 11) == 0);
+
+    ok(ptls_get_negotiated_group(client) == p->expected_group);
+    ok(ptls_get_negotiated_group(server) == p->expected_group);
+    ok(!!ptls_is_psk_handshake(client) == !!p->expect_psk_handshake);
+    ok(!!ptls_is_psk_handshake(server) == !!p->expect_psk_handshake);
+
+    ptls_free(client);
+    ptls_free(server);
+
+Exit:
+    ok(kst_num_contexts == 0);
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
+    ptls_buffer_dispose(&decbuf);
+    ptls_buffer_dispose(&ch1buf);
+    ptls_buffer_dispose(&ch2buf);
+}
+
+static void test_key_share_count_ch(void)
+{
+    kst_setup_groups();
+
+    /* zero means one; then, key shares are sent for the head of the list, in the order of supported_groups */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .key_share_count = 0, .ch1 = "A",
+                                   .expected_group = KST_GROUP_A});
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .key_share_count = 1, .ch1 = "A",
+                                   .expected_group = KST_GROUP_A});
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .key_share_count = 2, .ch1 = "AB",
+                                   .expected_group = KST_GROUP_A});
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .key_share_count = 3, .ch1 = "ABC",
+                                   .expected_group = KST_GROUP_A});
+    /* server picks the second key share */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "BC", .key_share_count = 3, .ch1 = "ABC",
+                                   .expected_group = KST_GROUP_B});
+}
+
+static void test_key_share_count_saves_hrr(void)
+{
+    kst_setup_groups();
+
+    /* with one key share, HRR is necessary to use the group supported by the server */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "B", .key_share_count = 1, .ch1 = "A", .ch2 = "B",
+                                   .expected_group = KST_GROUP_B});
+    /* with two, it is not */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "B", .key_share_count = 2, .ch1 = "AB",
+                                   .expected_group = KST_GROUP_B});
+}
+
+static void test_key_share_count_prefers_pq(void)
+{
+    kst_setup_groups();
+
+    /* the server adopts the post-quantum key share even though classical key shares precede it */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .pq_groups = "C", .key_share_count = 3,
+                                   .ch1 = "ABC", .expected_group = KST_GROUP_C});
+    /* among post-quantum key shares, the first one is adopted */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .pq_groups = "BC", .key_share_count = 3,
+                                   .ch1 = "ABC", .expected_group = KST_GROUP_B});
+    /* post-quantum key shares that the server does not support are ignored */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "AB", .pq_groups = "C", .key_share_count = 3,
+                                   .ch1 = "ABC", .expected_group = KST_GROUP_A});
+    /* when no post-quantum key share is offered but both sides support one, the server sends HRR to upgrade */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .pq_groups = "C", .key_share_count = 2,
+                                   .ch1 = "AB", .ch2 = "C", .expected_group = KST_GROUP_C});
+}
+
+static void do_test_key_share_count_hrr(int use_cookie)
+{
+    kst_setup_groups();
+
+    /* HRR with key_share; only the selected group is sent in the second ClientHello */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "C", .key_share_count = 2, .use_cookie = use_cookie,
+                                   .ch1 = "AB", .ch2 = "C", .expected_group = KST_GROUP_C});
+    /* HRR without key_share; the same key shares are sent again, and the server picks the first or the second */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "ABC", .key_share_count = 2, .enforce_retry = 1,
+                                   .use_cookie = use_cookie, .ch1 = "AB", .ch2 = "AB", .ch2_resends_key_shares = 1,
+                                   .expected_group = KST_GROUP_A});
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "BC", .key_share_count = 2, .enforce_retry = 1,
+                                   .use_cookie = use_cookie, .ch1 = "AB", .ch2 = "AB", .ch2_resends_key_shares = 1,
+                                   .expected_group = KST_GROUP_B});
+    /* no key share in the first ClientHello */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "BC", .key_share_count = 2,
+                                   .negotiate_before_key_exchange = 1, .use_cookie = use_cookie, .ch1 = "", .ch2 = "B",
+                                   .expected_group = KST_GROUP_B});
+}
+
+static void test_key_share_count_hrr_stateful(void)
+{
+    do_test_key_share_count_hrr(0);
+}
+
+static void test_key_share_count_hrr_stateless(void)
+{
+    do_test_key_share_count_hrr(1);
+}
+
+static void test_key_share_count_invalid_server_hello(void)
+{
+    kst_setup_groups();
+
+    /* ServerHello carrying a group that was offered in supported_groups, but for which no key share was sent */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "BC", .key_share_count = 2, .ch1 = "AB",
+                                   .rewrite_server_hello_group = KST_GROUP_C, .expected_group = KST_GROUP_B});
+    /* ServerHello carrying a group for which a key share was sent in the first ClientHello, but not in the second */
+    kst_run(&(struct kst_params_t){.client_groups = "ABC", .server_groups = "C", .key_share_count = 2, .ch1 = "AB", .ch2 = "C",
+                                   .rewrite_server_hello_group = KST_GROUP_A, .expected_group = KST_GROUP_C});
+}
+
+static void test_key_share_count_resumption(void)
+{
+    kst_setup_groups();
+    memset(saved_tickets, 0, sizeof(saved_tickets));
+
+    /* obtain a ticket after negotiating B, the second key share */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "B", .key_share_count = 2, .issue_ticket = 1,
+                                   .ch1 = "AB", .expected_group = KST_GROUP_B});
+    ptls_iovec_t ticket = saved_tickets[0];
+    if (ticket.base == NULL)
+        return;
+
+    /* only the key share for the group recorded in the ticket is sent (and psk_ke is used) */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "AB", .key_share_count = 2, .ticket = ticket,
+                                   .ch1 = "B", .expected_group = 0, .expect_psk_handshake = 1});
+    /* the server requires DHE */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "AB", .key_share_count = 2, .ticket = ticket,
+                                   .server_require_dhe_on_psk = 1, .ch1 = "B", .expected_group = KST_GROUP_B,
+                                   .expect_psk_handshake = 1});
+    /* HRR without key_share; the same key share is sent again (and the server does not resume after HRR) */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "AB", .key_share_count = 2, .ticket = ticket,
+                                   .enforce_retry = 1, .ch1 = "B", .ch2 = "B", .ch2_resends_key_shares = 1,
+                                   .expected_group = KST_GROUP_B});
+    /* the group recorded in the ticket is no longer supported; the ticket is dropped and the configured key shares are sent */
+    kst_run(&(struct kst_params_t){.client_groups = "AC", .server_groups = "ABC", .key_share_count = 2, .ticket = ticket,
+                                   .ch1 = "AC", .expected_group = KST_GROUP_A});
+
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(saved_tickets); ++i)
+        free(saved_tickets[i].base);
+    memset(saved_tickets, 0, sizeof(saved_tickets));
+}
+
+static void test_key_share_count_external_psk(void)
+{
+    kst_setup_groups();
+
+    /* key shares are sent, but the server uses psk_ke; the key shares are released */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "B", .key_share_count = 2, .external_psk = 1,
+                                   .ch1 = "AB", .expected_group = 0, .expect_psk_handshake = 1});
+    /* the server requires DHE, and picks the second key share */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "B", .key_share_count = 2, .external_psk = 1,
+                                   .server_require_dhe_on_psk = 1, .ch1 = "AB", .expected_group = KST_GROUP_B,
+                                   .expect_psk_handshake = 1});
+}
+
+/**
+ * Checks that HRR selecting a group for which a key share has already been sent is rejected, even if it is not the first one, and
+ * that HRR selecting a group for which no key share has been sent leads to a ClientHello carrying only the key share of that group.
+ */
+static void test_key_share_count_hrr_selected_group(void)
+{
+    uint8_t hrr[] = {0x16, 0x03, 0x03, 0x00, 0x38, 0x02, 0x00, 0x00, 0x34, 0x03, 0x03, 0xcf, 0x21, 0xad, 0x74, 0xe5,
+                     0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a,
+                     0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c, 0x00, 0x13, 0x01, 0x00, 0x00,
+                     0x0c, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x02, 0x00, 0x17};
+    ptls_key_exchange_algorithm_t *key_exchanges[4];
+    ptls_buffer_t ch1, ch2, msgbuf;
+    ptls_iovec_t ext;
+    uint16_t groups[KST_MAX_GROUPS];
+    size_t num_groups;
+
+    kst_setup_groups();
+    key_exchanges[0] = &kst_groups.client[0];
+    key_exchanges[1] = ctx->key_exchanges[0]; /* secp256r1 */
+    key_exchanges[2] = &kst_groups.client[1];
+    key_exchanges[3] = NULL;
+    ptls_buffer_init(&ch1, "", 0);
+    ptls_buffer_init(&ch2, "", 0);
+    ptls_buffer_init(&msgbuf, "", 0);
+
+    /* HRR selecting secp256r1, for which the second key share has been sent */
+    do_test_client_handle_hrr_ex(hrr, sizeof(hrr), key_exchanges, 2, PTLS_ALERT_ILLEGAL_PARAMETER, &ch1, NULL);
+    ok(kst_parse_client_hello(&ch1, &msgbuf, groups, &num_groups, &ext) == 0);
+    ok(num_groups == 2 && groups[0] == KST_GROUP_A && groups[1] == PTLS_GROUP_SECP256R1);
+    ok(kst_num_contexts == 0);
+
+    /* HRR selecting group B, for which no key share has been sent */
+    hrr[sizeof(hrr) - 2] = (uint8_t)(KST_GROUP_B >> 8);
+    hrr[sizeof(hrr) - 1] = (uint8_t)KST_GROUP_B;
+    do_test_client_handle_hrr_ex(hrr, sizeof(hrr), key_exchanges, 2, PTLS_ERROR_IN_PROGRESS, NULL, &ch2);
+    ok(kst_parse_client_hello(&ch2, &msgbuf, groups, &num_groups, &ext) == 0);
+    ok(num_groups == 1 && groups[0] == KST_GROUP_B);
+    ok(kst_num_contexts == 0);
+
+    ptls_buffer_dispose(&ch1);
+    ptls_buffer_dispose(&ch2);
+    ptls_buffer_dispose(&msgbuf);
+}
+
+static void test_key_share_count_free_mid_handshake(void)
+{
+    ptls_key_exchange_algorithm_t *key_exchanges[4];
+    ptls_context_t ctx_client = *ctx;
+    ptls_buffer_t cbuf;
+
+    kst_setup_groups();
+    kst_build_list(key_exchanges, 0, "ABC");
+    ctx_client.key_exchanges = key_exchanges;
+    ctx_client.key_share_count = 3;
+    ptls_buffer_init(&cbuf, "", 0);
+
+    ptls_t *client = ptls_new(&ctx_client, 0);
+    ok(ptls_handshake(client, &cbuf, NULL, NULL, NULL) == PTLS_ERROR_IN_PROGRESS);
+    ok(kst_num_contexts == 3);
+    ptls_free(client);
+    ok(kst_num_contexts == 0);
+
+    ptls_buffer_dispose(&cbuf);
+}
+
+/**
+ * When the key exchange fails upon receiving ServerHello, all the key shares are released. The client must not be left with
+ * stale entries, which would be accessed if the application kept on feeding handshake messages after the error.
+ */
+static void test_key_share_count_failed_key_exchange(void)
+{
+    ptls_key_exchange_algorithm_t *client_keyex[KST_MAX_GROUPS], *server_keyex[KST_MAX_GROUPS];
+    ptls_cipher_suite_t *cipher_suites[] = {find_cipher(ctx, PTLS_CIPHER_SUITE_AES_128_GCM_SHA256), NULL};
+    ptls_context_t ctx_client = *ctx, ctx_server = *ctx_peer;
+    ptls_t *client, *server;
+    ptls_buffer_t cbuf, sbuf;
+    size_t consumed;
+    int ret;
+
+    kst_setup_groups();
+    kst_build_list(client_keyex, 0, "AB");
+    kst_build_list(server_keyex, 1, "A");
+    ctx_client.key_exchanges = client_keyex;
+    ctx_client.key_share_count = 2;
+    ctx_client.cipher_suites = cipher_suites;
+    ctx_server.key_exchanges = server_keyex;
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&sbuf, "", 0);
+
+    client = ptls_new(&ctx_client, 0);
+    server = ptls_new(&ctx_server, 1);
+
+    ret = ptls_handshake(client, &cbuf, NULL, NULL, NULL);
+    ok(ret == PTLS_ERROR_IN_PROGRESS);
+    ok(kst_num_contexts == 2);
+    consumed = cbuf.off;
+    ret = ptls_handshake(server, &sbuf, cbuf.base, &consumed, NULL);
+    ok(ret == 0);
+    cbuf.off = 0;
+
+    /* key exchange fails upon ServerHello; every key share is released, including the one not selected */
+    kst_fail_exchange = 1;
+    consumed = sbuf.off;
+    ret = ptls_handshake(client, &cbuf, sbuf.base, &consumed, NULL);
+    kst_fail_exchange = 0;
+    ok(ret == PTLS_ALERT_DECODE_ERROR);
+    ok(kst_num_contexts == 0);
+
+    /* the application ignores the error and feeds a cookie-only HRR, which is rejected as there are no key shares to send again */
+    consumed = sizeof(hrr_cookie_only);
+    ret = ptls_handshake(client, &cbuf, hrr_cookie_only, &consumed, NULL);
+    ok(ret == PTLS_ALERT_ILLEGAL_PARAMETER);
+    ok(kst_num_contexts == 0);
+
+    ptls_free(client);
+    ptls_free(server);
+    ok(kst_num_contexts == 0);
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&sbuf);
+}
+
+static void test_key_share_count_exceeding(void)
+{
+#ifdef NDEBUG
+    ptls_key_exchange_algorithm_t *key_exchanges[3], *key_exchanges_short[2];
+    ptls_context_t ctx_client = *ctx, ctx_short;
+    ptls_buffer_t cbuf, msgbuf;
+    ptls_iovec_t ext;
+    uint16_t groups[KST_MAX_GROUPS];
+    size_t num_groups;
+    ptls_t *client;
+
+    kst_setup_groups();
+
+    /* key shares are sent for all the key exchanges, and the handshake succeeds */
+    kst_run(&(struct kst_params_t){.client_groups = "AB", .server_groups = "AB", .key_share_count = 3, .ch1 = "AB",
+                                   .expected_group = KST_GROUP_A});
+
+    ptls_buffer_init(&cbuf, "", 0);
+    ptls_buffer_init(&msgbuf, "", 0);
+
+    /* the context is replaced by one with fewer key exchanges after the client is created */
+    kst_build_list(key_exchanges, 0, "AB");
+    kst_build_list(key_exchanges_short, 0, "A");
+    ctx_client.key_exchanges = key_exchanges;
+    ctx_client.key_share_count = 2;
+    ctx_short = ctx_client;
+    ctx_short.key_exchanges = key_exchanges_short;
+    ok((client = ptls_client_new(&ctx_client)) != NULL);
+    ptls_set_context(client, &ctx_short);
+    ok(ptls_handshake(client, &cbuf, NULL, NULL, NULL) == PTLS_ERROR_IN_PROGRESS);
+    kst_check_client_hello(&cbuf, &msgbuf, "A", &ext);
+    ptls_free(client);
+    ok(kst_num_contexts == 0);
+
+    /* without key exchanges, no key share is sent */
+    cbuf.off = 0;
+    ctx_client.key_exchanges = NULL;
+    ctx_client.key_share_count = 1;
+    ok((client = ptls_client_new(&ctx_client)) != NULL);
+    ok(ptls_handshake(client, &cbuf, NULL, NULL, NULL) == PTLS_ERROR_IN_PROGRESS);
+    ok(kst_parse_client_hello(&cbuf, &msgbuf, groups, &num_groups, &ext) == 0);
+    ok(num_groups == 0);
+    ptls_free(client);
+    ok(kst_num_contexts == 0);
+
+    ptls_buffer_dispose(&cbuf);
+    ptls_buffer_dispose(&msgbuf);
+#else
+    note("skipped; debug builds abort when key_share_count exceeds the number of key exchanges");
+#endif
+}
+
+static void test_key_share_count(void)
+{
+    subtest("client-hello", test_key_share_count_ch);
+    subtest("saves-hrr", test_key_share_count_saves_hrr);
+    subtest("prefers-pq", test_key_share_count_prefers_pq);
+    subtest("hrr-stateful", test_key_share_count_hrr_stateful);
+    if (!(ctx_peer->ech.server.create_opener != NULL && test_client_ech_configs.base != NULL))
+        subtest("hrr-stateless", test_key_share_count_hrr_stateless);
+    subtest("invalid-server-hello", test_key_share_count_invalid_server_hello);
+    /* resumption does not work when the client offers ECH but the server does not recognize that */
+    if (!(test_client_ech_configs.base != NULL && ctx_peer->ech.server.create_opener == NULL))
+        subtest("resumption", test_key_share_count_resumption);
+    subtest("external-psk", test_key_share_count_external_psk);
+    subtest("free-mid-handshake", test_key_share_count_free_mid_handshake);
 }
 
 static ptls_t *stateless_hrr_prepare(ptls_buffer_t *sbuf, ptls_handshake_properties_t *server_hs_prop)
@@ -3354,6 +4089,7 @@ static void test_all_handshakes_core(void)
     }
     subtest("key-update", test_key_update);
     subtest("pre-shared-key", test_pre_shared_key);
+    subtest("key-share-count", test_key_share_count);
     subtest("handshake-api", test_handshake_api);
 }
 
@@ -3830,6 +4566,9 @@ void test_picotls(void)
             PTLS_CIPHER_SUITE_AES_256_GCM_SHA384);
     subtest("hrr-selected-group-matches-ch1-key-share", test_hrr_invalid_selected_group, PTLS_GROUP_SECP256R1);
     subtest("hrr-selected-group-ffff", test_hrr_invalid_selected_group, 0xffff);
+    subtest("hrr-selected-group-with-key-share-count", test_key_share_count_hrr_selected_group);
+    subtest("key-share-count-failed-key-exchange", test_key_share_count_failed_key_exchange);
+    subtest("key-share-count-exceeding", test_key_share_count_exceeding);
     subtest("hrr-without-change", test_hrr_without_change);
     subtest("hrr-cookie-only", test_hrr_cookie_only);
     subtest("hrr-large-cookie", test_hrr_large_cookie);

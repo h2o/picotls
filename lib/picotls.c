@@ -271,7 +271,9 @@ struct st_ptls_t {
      */
     char *negotiated_protocol;
     /**
-     * offered or selected key-exchange, also retained for session tickets
+     * Selected key-exchange, also retained for session tickets. On the client, until ServerHello is received, this is the primary
+     * key-exchange being offered (i.e., the one recorded in the session ticket, `key_exchanges[0]`, or the one selected by
+     * HelloRetryRequest).
      */
     ptls_key_exchange_algorithm_t *key_share;
     /**
@@ -342,7 +344,15 @@ struct st_ptls_t {
         struct {
             ptls_iovec_t legacy_session_id;
             uint8_t legacy_session_id_buf[32];
-            ptls_key_exchange_context_t *key_share_ctx;
+            /**
+             * key shares offered in ClientHello, in the order of the supported_groups extension. `list` is non-NULL between
+             * sending ClientHello and receiving ServerHello, and is retained across a HelloRetryRequest that does not carry
+             * key_share, so that the same key shares are sent again (RFC 9846 Section 4.2.2).
+             */
+            struct {
+                ptls_key_exchange_context_t **list;
+                size_t count;
+            } key_shares;
             unsigned offered_psk : 1;
             /**
              * if 1-RTT write key is active
@@ -450,6 +460,10 @@ struct st_ptls_server_hello_t {
     uint8_t random_[PTLS_HELLO_RANDOM_SIZE];
     ptls_iovec_t legacy_session_id;
     int is_retry_request;
+    /**
+     * index of `tls->client.key_shares.list` that corresponds to `peerkey`
+     */
+    size_t key_share_index;
     union {
         ptls_iovec_t peerkey;
         struct {
@@ -2221,7 +2235,9 @@ static int select_key_share(ptls_key_exchange_algorithm_t **selected, ptls_iovec
         ptls_key_exchange_algorithm_t **c = candidates;
         for (; *c != NULL; ++c) {
             if ((*c)->id == group) {
-                if (*selected == NULL) {
+                /* Adopt the first key share that we support, except that a post-quantum key share is preferred over classical
+                 * ones; among post-quantum key shares, the first one is adopted. */
+                if (*selected == NULL || ((*c)->post_quantum && !(*selected)->post_quantum)) {
                     *selected = *c;
                     *peer_key = key;
                 }
@@ -2255,6 +2271,54 @@ Exit:
     return ret;
 }
 
+static size_t count_key_exchanges(ptls_key_exchange_algorithm_t **list)
+{
+    size_t count = 0;
+    if (list != NULL)
+        while (list[count] != NULL)
+            ++count;
+    return count;
+}
+
+static void client_release_key_shares(ptls_t *tls)
+{
+    if (tls->client.key_shares.list == NULL)
+        return;
+    for (size_t i = 0; i < tls->client.key_shares.count; ++i)
+        if (tls->client.key_shares.list[i] != NULL)
+            tls->client.key_shares.list[i]->on_exchange(&tls->client.key_shares.list[i], 1, NULL, ptls_iovec_init(NULL, 0));
+    free(tls->client.key_shares.list);
+    tls->client.key_shares.list = NULL;
+    tls->client.key_shares.count = 0;
+}
+
+/**
+ * Instantiates a key share for each of the first `count` entries of `algos`.
+ */
+static int client_create_key_shares(ptls_t *tls, ptls_key_exchange_algorithm_t **algos, size_t count)
+{
+    int ret;
+
+    assert(tls->client.key_shares.list == NULL);
+    assert(count != 0);
+
+    if ((tls->client.key_shares.list = malloc(sizeof(*tls->client.key_shares.list) * count)) == NULL)
+        return PTLS_ERROR_NO_MEMORY;
+    for (size_t i = 0; i < count; ++i) {
+        /* RFC 9846 Section 4.3.8: clients MUST NOT offer multiple KeyShareEntry values for the same group */
+        for (size_t j = 0; j < i; ++j)
+            assert(algos[i]->id != algos[j]->id && "duplicate entry in ptls_context_t::key_exchanges");
+        tls->client.key_shares.list[i] = NULL;
+        tls->client.key_shares.count = i + 1;
+        if ((ret = algos[i]->create(algos[i], &tls->client.key_shares.list[i])) != 0) {
+            client_release_key_shares(tls);
+            return ret;
+        }
+    }
+
+    return 0;
+}
+
 /**
  * Within the outer ECH extension, returns the number of bytes that preceeds the AEAD-encrypted payload.
  */
@@ -2271,7 +2335,8 @@ enum encode_ch_mode { ENCODE_CH_MODE_INNER, ENCODE_CH_MODE_ENCODED_INNER, ENCODE
 
 static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum encode_ch_mode mode, int is_second_flight,
                                ptls_handshake_properties_t *properties, const void *client_random,
-                               ptls_key_exchange_context_t *key_share_ctx, const char *sni_name, ptls_iovec_t legacy_session_id,
+                               ptls_key_exchange_context_t **key_shares, size_t num_key_shares, const char *sni_name,
+                               ptls_iovec_t legacy_session_id,
                                struct st_ptls_ech_t *ech, size_t *ech_size_offset, ptls_iovec_t ech_replay, ptls_iovec_t psk_secret,
                                ptls_iovec_t psk_identity, uint32_t obfuscated_ticket_age, size_t psk_binder_size,
                                ptls_iovec_t *cookie, int using_early_data)
@@ -2346,9 +2411,10 @@ static int encode_client_hello(ptls_context_t *ctx, ptls_buffer_t *sendbuf, enum
                 } else {
                     buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_KEY_SHARE, {
                         ptls_buffer_push_block(sendbuf, 2, {
-                            if (key_share_ctx != NULL &&
-                                (ret = push_key_share_entry(sendbuf, key_share_ctx->algo->id, key_share_ctx->pubkey)) != 0)
-                                goto Exit;
+                            for (size_t i = 0; i < num_key_shares; ++i) {
+                                if ((ret = push_key_share_entry(sendbuf, key_shares[i]->algo->id, key_shares[i]->pubkey)) != 0)
+                                    goto Exit;
+                            }
                         });
                     });
                 }
@@ -2600,16 +2666,29 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
         }
     }
 
-    /* use the default key share if still not undetermined */
-    if (tls->key_share == NULL && tls->ctx->key_exchanges != NULL &&
-        !(properties != NULL && properties->client.negotiate_before_key_exchange))
-        tls->key_share = tls->ctx->key_exchanges[0];
-
-    /* instantiate key share context */
-    assert(tls->client.key_share_ctx == NULL);
-    if (tls->key_share != NULL) {
-        if ((ret = tls->key_share->create(tls->key_share, &tls->client.key_share_ctx)) != 0)
+    /* Instantiate key shares, unless they are being retained (i.e., `key_shares.list` is NULL exactly when new key shares have to
+     * be generated). */
+    if (tls->client.key_shares.list != NULL) {
+        /* responding to HelloRetryRequest without key_share; send the same key shares again (RFC 9846 Section 4.2.2) */
+        assert(is_second_flight);
+    } else if (tls->key_share != NULL) {
+        /* the key exchange recorded in the session ticket, or the one selected by HelloRetryRequest */
+        if ((ret = client_create_key_shares(tls, &tls->key_share, 1)) != 0)
             goto Exit;
+    } else if (tls->ctx->key_exchanges != NULL && !(properties != NULL && properties->client.negotiate_before_key_exchange)) {
+        /* first `key_share_count` entries of the supported key exchanges, limited to the number of entries; the context might have
+         * been replaced since `ptls_client_new` (see `ptls_set_context`), hence the assertion is repeated */
+        size_t num_key_exchanges = count_key_exchanges(tls->ctx->key_exchanges);
+        assert(tls->ctx->key_share_count <= num_key_exchanges &&
+               "ptls_context_t::key_share_count exceeds the number of key_exchanges");
+        size_t num_key_shares = tls->ctx->key_share_count != 0 ? tls->ctx->key_share_count : 1;
+        if (num_key_shares > num_key_exchanges)
+            num_key_shares = num_key_exchanges;
+        if (num_key_shares != 0) {
+            if ((ret = client_create_key_shares(tls, tls->ctx->key_exchanges, num_key_shares)) != 0)
+                goto Exit;
+            tls->key_share = tls->ctx->key_exchanges[0];
+        }
     }
 
     /* initialize key schedule */
@@ -2630,7 +2709,8 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
     /* generate true (inner) CH */
     if ((ret = encode_client_hello(tls->ctx, emitter->buf, ENCODE_CH_MODE_INNER, is_second_flight, properties,
                                    tls->ech.aead != NULL ? tls->ech.inner_client_random : tls->client_random,
-                                   tls->client.key_share_ctx, sni_name, tls->client.legacy_session_id, &tls->ech, NULL,
+                                   tls->client.key_shares.list, tls->client.key_shares.count, sni_name,
+                                   tls->client.legacy_session_id, &tls->ech, NULL,
                                    tls->ech.client.first_ech, psk.secret, psk.identity, obfuscated_ticket_age,
                                    tls->key_schedule->hashes[0].algo->digest_size, cookie, tls->client.using_early_data)) != 0)
         goto Exit;
@@ -2647,7 +2727,8 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
     if (tls->ech.aead != NULL) {
         /* build EncodedCHInner */
         if ((ret = encode_client_hello(tls->ctx, &encoded_ch_inner, ENCODE_CH_MODE_ENCODED_INNER, is_second_flight, properties,
-                                       tls->ech.inner_client_random, tls->client.key_share_ctx, sni_name,
+                                       tls->ech.inner_client_random, tls->client.key_shares.list, tls->client.key_shares.count,
+                                       sni_name,
                                        tls->client.legacy_session_id, &tls->ech, NULL, ptls_iovec_init(NULL, 0), psk.secret,
                                        psk.identity, obfuscated_ticket_age, tls->key_schedule->hashes[0].algo->digest_size, cookie,
                                        tls->client.using_early_data)) != 0)
@@ -2679,7 +2760,8 @@ static int send_client_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_
         size_t ech_payload_size = encoded_ch_inner.off - PTLS_HANDSHAKE_HEADER_SIZE + tls->ech.aead->algo->tag_size,
                ech_size_offset = ech_payload_size;
         if ((ret = encode_client_hello(tls->ctx, emitter->buf, ENCODE_CH_MODE_OUTER, is_second_flight, properties,
-                                       tls->client_random, tls->client.key_share_ctx, tls->ech.client.public_name,
+                                       tls->client_random, tls->client.key_shares.list, tls->client.key_shares.count,
+                                       tls->ech.client.public_name,
                                        tls->client.legacy_session_id, &tls->ech, &ech_size_offset, ptls_iovec_init(NULL, 0),
                                        psk.secret, psk.identity, obfuscated_ticket_age,
                                        tls->key_schedule->hashes[0].algo->digest_size, cookie, tls->client.using_early_data)) != 0)
@@ -2860,7 +2942,13 @@ static int decode_server_hello(ptls_t *tls, struct st_ptls_server_hello_t *sh, c
                                       ret = PTLS_ALERT_DECODE_ERROR;
                                       goto Exit;
                                   }
-                                  if (tls->key_share == NULL || tls->key_share->id != group) {
+                                  /* the server's share MUST be in a group for which a key share was sent (RFC 9846 Section
+                                   * 4.3.8) */
+                                  for (sh->key_share_index = 0; sh->key_share_index < tls->client.key_shares.count;
+                                       ++sh->key_share_index)
+                                      if (tls->client.key_shares.list[sh->key_share_index]->algo->id == group)
+                                          break;
+                                  if (sh->key_share_index == tls->client.key_shares.count) {
                                       ret = PTLS_ALERT_ILLEGAL_PARAMETER;
                                       goto Exit;
                                   }
@@ -2948,10 +3036,6 @@ static int handle_hello_retry_request(ptls_t *tls, ptls_message_emitter_t *emitt
 {
     int ret;
 
-    if (tls->client.key_share_ctx != NULL) {
-        tls->client.key_share_ctx->on_exchange(&tls->client.key_share_ctx, 1, NULL, ptls_iovec_init(NULL, 0));
-        tls->client.key_share_ctx = NULL;
-    }
     if (tls->client.using_early_data) {
         /* release traffic encryption key so that 2nd CH goes out in cleartext, but keep the epoch at 1 since we've already
          * called derive-secret */
@@ -2964,7 +3048,8 @@ static int handle_hello_retry_request(ptls_t *tls, ptls_message_emitter_t *emitt
     }
 
     if (sh->retry_request.selected_group != UINT16_MAX) {
-        /* we offer the first key_exchanges[0] as KEY_SHARE unless client.negotiate_before_key_exchange is set */
+        /* RFC 9846 Section 4.3.8: the selected group MUST be one that was offered in supported_groups (i.e., `key_exchanges`), but
+         * MUST NOT be one for which a key share was sent. Then, the key shares are replaced by one for the selected group. */
         ptls_key_exchange_algorithm_t **cand;
         for (cand = tls->ctx->key_exchanges; *cand != NULL; ++cand)
             if ((*cand)->id == sh->retry_request.selected_group)
@@ -2973,13 +3058,18 @@ static int handle_hello_retry_request(ptls_t *tls, ptls_message_emitter_t *emitt
             ret = PTLS_ALERT_ILLEGAL_PARAMETER;
             goto Exit;
         }
-        if (tls->key_share != NULL && sh->retry_request.selected_group == tls->key_share->id) {
-            ret = PTLS_ALERT_ILLEGAL_PARAMETER;
-            goto Exit;
+        for (size_t i = 0; i < tls->client.key_shares.count; ++i) {
+            if (tls->client.key_shares.list[i]->algo->id == sh->retry_request.selected_group) {
+                ret = PTLS_ALERT_ILLEGAL_PARAMETER;
+                goto Exit;
+            }
         }
+        client_release_key_shares(tls);
         tls->key_share = *cand;
-    } else if (tls->key_share != NULL) {
-        /* Retain the key-share used in the first CH, if the server does not specify one. But then, the HRR has to carry a cookie,
+    } else if (tls->client.key_shares.count != 0) {
+        /* Retain the key shares sent in the first CH, if the server does not specify one; RFC 9846 Section 4.2.2 requires the
+         * second CH to be the same except for the listed changes, which do not include replacing the key shares. Doing so also
+         * keeps the group bound to the cookie by a stateless server consistent. But then, the HRR has to carry a cookie,
          * as RFC 9846 Section 4.2.4 requires the client to abort if the HRR would not result in any change in the CH. Checking the
          * two is sufficient, because HRR can carry only the extensions offered by the client, except for cookie (Section 4.2.4),
          * and among them, key_share and cookie are the only ones that change CH: supported_versions and encrypted_client_hello do
@@ -3114,12 +3204,19 @@ static int client_handle_hello(ptls_t *tls, ptls_message_emitter_t *emitter, ptl
     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
 
     if (sh.peerkey.base != NULL) {
-        if ((ret = tls->client.key_share_ctx->on_exchange(&tls->client.key_share_ctx, 1, &ecdh_secret, sh.peerkey)) != 0) {
+        assert(sh.key_share_index < tls->client.key_shares.count);
+        ptls_key_exchange_context_t **selected = &tls->client.key_shares.list[sh.key_share_index];
+        ptls_key_exchange_algorithm_t *algo = (*selected)->algo; /* `on_exchange` clears `*selected` */
+        if ((ret = (*selected)->on_exchange(selected, 1, &ecdh_secret, sh.peerkey)) != 0) {
             assert(ecdh_secret.base == NULL);
+            client_release_key_shares(tls);
             goto Exit;
         }
-        tls->negotiated_group = tls->key_share->id;
+        tls->key_share = algo;
+        tls->negotiated_group = algo->id;
     }
+    /* key shares that have not been selected are no longer needed */
+    client_release_key_shares(tls);
 
     if ((ret = key_schedule_extract(tls->key_schedule, ecdh_secret)) != 0)
         goto Exit;
@@ -5563,6 +5660,9 @@ ptls_t *ptls_client_new(ptls_context_t *ctx)
 {
     ptls_t *tls;
 
+    assert(ctx->key_share_count <= count_key_exchanges(ctx->key_exchanges) &&
+           "ptls_context_t::key_share_count exceeds the number of key_exchanges");
+
     if ((tls = new_instance(ctx, 0)) == NULL)
         return NULL;
 
@@ -5890,8 +5990,7 @@ void ptls_free(ptls_t *tls)
         if (tls->server.async_job != NULL)
             tls->server.async_job->destroy_(tls->server.async_job);
     } else {
-        if (tls->client.key_share_ctx != NULL)
-            tls->client.key_share_ctx->on_exchange(&tls->client.key_share_ctx, 1, NULL, ptls_iovec_init(NULL, 0));
+        client_release_key_shares(tls);
         if (tls->client.certificate_request.context.base != NULL)
             free(tls->client.certificate_request.context.base);
         free(tls->ech.client.public_name);
