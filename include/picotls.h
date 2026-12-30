@@ -438,6 +438,10 @@ typedef const struct st_ptls_cipher_algorithm_t {
     size_t iv_size;
     size_t context_size;
     int (*setup_crypto)(ptls_cipher_context_t *ctx, int is_enc, const void *key);
+    /**
+     * if the context requires an alignment stricter than that of `malloc`, set to log2(alignment); otherwise zero
+     */
+    uint8_t context_align_bits;
 } ptls_cipher_algorithm_t;
 
 /**

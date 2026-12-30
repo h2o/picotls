@@ -1194,13 +1194,15 @@ ptls_cipher_algorithm_t ptls_fusion_aes128ctr = {"AES128-CTR",
                                                  1, // block size
                                                  PTLS_AES_IV_SIZE,
                                                  sizeof(struct ctr_context),
-                                                 aes128ctr_setup};
+                                                 aes128ctr_setup,
+                                                 PTLS_FUSION_AESECB_ALIGN_BITS};
 ptls_cipher_algorithm_t ptls_fusion_aes256ctr = {"AES256-CTR",
                                                  PTLS_AES256_KEY_SIZE,
                                                  1, // block size
                                                  PTLS_AES_IV_SIZE,
                                                  sizeof(struct ctr_context),
-                                                 aes256ctr_setup};
+                                                 aes256ctr_setup,
+                                                 PTLS_FUSION_AESECB_ALIGN_BITS};
 ptls_aead_algorithm_t ptls_fusion_aes128gcm = {"AES128-GCM",
                                                PTLS_AESGCM_CONFIDENTIALITY_LIMIT,
                                                PTLS_AESGCM_INTEGRITY_LIMIT,
@@ -2198,6 +2200,7 @@ ptls_cipher_algorithm_t ptls_fusion_quiclb = {
     .iv_size = 0,
     .context_size = sizeof(struct fusion_quiclb_context),
     .setup_crypto = fusion_quiclb_setup_crypto,
+    .context_align_bits = PTLS_FUSION_AESECB_ALIGN_BITS,
 };
 
 #ifdef _WINDOWS

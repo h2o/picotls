@@ -90,7 +90,7 @@ static void test_gfmul(void)
     ptls_fusion_aesgcm_context_t *ctx;
     size_t ghash_cnt = 4;
 
-    ctx = malloc(calc_aesgcm_context_size(&ghash_cnt, ptls_fusion_can_aesni256));
+    ctx = aligned_alloc(32, calc_aesgcm_context_size(&ghash_cnt, ptls_fusion_can_aesni256));
     *ctx = (ptls_fusion_aesgcm_context_t){
         .ecb = {.aesni256 = ptls_fusion_can_aesni256},
         .capacity = ghash_cnt * 16,
@@ -227,7 +227,7 @@ static void test_gfmul(void)
         ok(memcmp(&hash, "\x52\xce\x25\x22\x86\x2c\x91\xa4\xe7\x4e\xf9\x9a\x32\x77\xbd\x3e", 16) == 0);
     }
 
-    free(ctx);
+    aligned_free(ctx);
 
 #undef GHASH128
 #undef GHASH256
@@ -551,12 +551,34 @@ static void test_non_temporal(void)
     subtest("256", test_non_temporal_aes256gcm);
 }
 
+static void test_cipher_context_alignment(void)
+{
+    static ptls_cipher_algorithm_t *const algos[] = {&ptls_fusion_aes128ctr, &ptls_fusion_aes256ctr, &ptls_fusion_quiclb};
+    static const uint8_t key[PTLS_MAX_SECRET_SIZE];
+
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(algos); ++i) {
+        /* `malloc` might return an aligned block by chance, hence create more than one */
+        ptls_cipher_context_t *ctx[8];
+        int aligned = 1;
+        for (size_t j = 0; j < PTLS_ELEMENTSOF(ctx); ++j) {
+            ctx[j] = ptls_cipher_new(algos[i], 1, key);
+            if ((uintptr_t)ctx[j] % (1 << PTLS_FUSION_AESECB_ALIGN_BITS) != 0)
+                aligned = 0;
+        }
+        ok(aligned);
+        for (size_t j = 0; j < PTLS_ELEMENTSOF(ctx); ++j)
+            ptls_cipher_free(ctx[j]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (!ptls_fusion_is_supported_by_cpu()) {
         note("CPU does have the necessary features (avx2, aes, pclmul)\n");
         return done_testing();
     }
+    subtest("cipher-context-alignment", test_cipher_context_alignment);
+
     int can256bit = ptls_fusion_can_aesni256;
     ptls_fusion_can_aesni256 = 0;
 

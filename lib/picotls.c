@@ -6887,15 +6887,38 @@ int ptls_tls12_phash(ptls_hash_algorithm_t *algo, void *output, size_t outlen, p
     return 0;
 }
 
+static void free_cipher_context(ptls_cipher_algorithm_t *algo, ptls_cipher_context_t *ctx)
+{
+#ifdef _WINDOWS
+    if (algo->context_align_bits != 0) {
+        _aligned_free(ctx);
+        return;
+    }
+#endif
+    free(ctx);
+}
+
 ptls_cipher_context_t *ptls_cipher_new(ptls_cipher_algorithm_t *algo, int is_enc, const void *key)
 {
     ptls_cipher_context_t *ctx;
 
-    if ((ctx = (ptls_cipher_context_t *)malloc(algo->context_size)) == NULL)
-        return NULL;
+    if (algo->context_align_bits != 0) {
+#ifdef _WINDOWS
+        if ((ctx = (ptls_cipher_context_t *)_aligned_malloc(algo->context_size, (size_t)1 << algo->context_align_bits)) == NULL)
+            return NULL;
+#else
+        void *p;
+        if (posix_memalign(&p, (size_t)1 << algo->context_align_bits, algo->context_size) != 0)
+            return NULL;
+        ctx = (ptls_cipher_context_t *)p;
+#endif
+    } else {
+        if ((ctx = (ptls_cipher_context_t *)malloc(algo->context_size)) == NULL)
+            return NULL;
+    }
     *ctx = (ptls_cipher_context_t){algo};
     if (algo->setup_crypto(ctx, is_enc, key) != 0) {
-        free(ctx);
+        free_cipher_context(algo, ctx);
         ctx = NULL;
     }
     return ctx;
@@ -6903,8 +6926,10 @@ ptls_cipher_context_t *ptls_cipher_new(ptls_cipher_algorithm_t *algo, int is_enc
 
 void ptls_cipher_free(ptls_cipher_context_t *ctx)
 {
+    ptls_cipher_algorithm_t *algo = ctx->algo;
+
     ctx->do_dispose(ctx);
-    free(ctx);
+    free_cipher_context(algo, ctx);
 }
 
 ptls_aead_context_t *new_aead(ptls_aead_algorithm_t *aead, ptls_hash_algorithm_t *hash, int is_enc, const void *secret,
