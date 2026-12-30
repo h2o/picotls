@@ -38,6 +38,11 @@ extern "C" {
 #define PTLS_X86_CACHE_LINE_ALIGN_BITS 6 /* 64-bytes */
 #endif
 
+/**
+ * log2 of the alignment required by `ptls_fusion_aesecb_context_t`
+ */
+#define PTLS_FUSION_AESECB_ALIGN_BITS 5 /* 32-bytes */
+
 typedef struct ptls_fusion_aesecb_context {
     union {
         __m128i m128[PTLS_FUSION_AES256_ROUNDS + 1];
@@ -45,7 +50,7 @@ typedef struct ptls_fusion_aesecb_context {
     } keys;
     unsigned rounds;
     uint8_t aesni256;
-} __attribute__((aligned(32))) ptls_fusion_aesecb_context_t;
+} __attribute__((aligned(1 << PTLS_FUSION_AESECB_ALIGN_BITS))) ptls_fusion_aesecb_context_t;
 
 typedef struct ptls_fusion_aesgcm_context ptls_fusion_aesgcm_context_t;
 
