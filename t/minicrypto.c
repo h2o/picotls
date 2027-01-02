@@ -29,6 +29,7 @@
 #include "../lib/cifra.c"
 #include "../lib/uecc.c"
 #include "picotls/asn1.h"
+#include "picotls/pembase64.h"
 #include "test.h"
 
 static void test_secp256r1_key_exchange(void)
@@ -273,6 +274,44 @@ static void test_asn1_recursion(void)
     ok(ptls_asn1_validation(too_deep, len, NULL) == PTLS_ERROR_INCORRECT_ASN1_SYNTAX);
 }
 
+/* end of the last base64 line in t/assets/secp256r1-pkcs8/key.pem; the END line read next is too short to overwrite it */
+static const char pem_clear_needle[] = "CWT7FPyGfNQGwv2d6Jk/SIwr";
+static size_t pem_clear_count;
+static void (*pem_clear_orig)(void *p, size_t len);
+
+static void pem_clear_memory(void *p, size_t len)
+{
+    const size_t needle_len = sizeof(pem_clear_needle) - 1;
+
+    for (size_t i = 0; i + needle_len <= len; ++i) {
+        if (memcmp((const char *)p + i, pem_clear_needle, needle_len) == 0) {
+            ++pem_clear_count;
+            break;
+        }
+    }
+    pem_clear_orig(p, len);
+}
+
+static void test_pem_clear(void)
+{
+    ptls_iovec_t key = {NULL};
+    size_t num_keys;
+    int ret;
+
+    pem_clear_count = 0;
+    pem_clear_orig = ptls_clear_memory;
+    ptls_clear_memory = pem_clear_memory;
+    ret = ptls_load_pem_objects("t/assets/secp256r1-pkcs8/key.pem", "PRIVATE KEY", &key, 1, &num_keys);
+    ptls_clear_memory = pem_clear_orig;
+
+    ok(ret == 0);
+    ok(num_keys == 1);
+    /* the text is cleared both in the buffer used by stdio and in the line buffer */
+    ok(pem_clear_count == 2);
+
+    free(key.base);
+}
+
 DEFINE_FFX_AES128_ALGORITHMS(minicrypto);
 DEFINE_FFX_CHACHA20_ALGORITHMS(minicrypto);
 
@@ -305,6 +344,7 @@ int main(int argc, char **argv)
     subtest("asn1-bounds", test_asn1_empty_input);
     subtest("asn1-recursion", test_asn1_recursion);
     subtest("hrr", test_hrr);
+    subtest("pem-clear", test_pem_clear);
 
     return done_testing();
 }
