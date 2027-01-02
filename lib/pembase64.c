@@ -291,12 +291,16 @@ static int ptls_get_pem_object(FILE *F, const char *label, ptls_buffer_t *buf)
         }
     }
 
+    /* might contain part of a private key */
+    ptls_clear_memory(line, sizeof(line));
+
     return ret;
 }
 
 int ptls_load_pem_objects(char const *pem_fname, const char *label, ptls_iovec_t *list, size_t list_max, size_t *nb_objects)
 {
     FILE *F;
+    char iobuf[4096];
     int ret = 0;
     size_t count = 0;
 #ifdef _WINDOWS
@@ -312,6 +316,11 @@ int ptls_load_pem_objects(char const *pem_fname, const char *label, ptls_iovec_t
 #endif
 
     *nb_objects = 0;
+
+    /* have stdio use our buffer, so that the text, which might be that of a private key, can be cleared after closing the file */
+    if (ret == 0 && setvbuf(F, iobuf, _IOFBF, sizeof(iobuf)) != 0) {
+        ret = -1;
+    }
 
     if (ret == 0) {
         while (count < list_max) {
@@ -344,6 +353,7 @@ int ptls_load_pem_objects(char const *pem_fname, const char *label, ptls_iovec_t
 
     if (F != NULL) {
         fclose(F);
+        ptls_clear_memory(iobuf, sizeof(iobuf));
     }
 
     return ret;
